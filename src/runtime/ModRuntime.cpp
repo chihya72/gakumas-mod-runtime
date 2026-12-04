@@ -16,6 +16,7 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cstddef>
 #include <cstring>
 #include <cwchar>
 #include <filesystem>
@@ -599,9 +600,13 @@ namespace GakumasMod::Runtime {
 
         bool IsNativeObjectAlive(void* obj) {
             if (!obj) return false;
-            static auto IsNativeObjectAliveFn = reinterpret_cast<bool (*)(void*)>(
-                Il2cppUtils::GetMethodPointer("UnityEngine.CoreModule.dll", "UnityEngine", "Object", "IsNativeObjectAlive"));
-            return IsNativeObjectAliveFn ? IsNativeObjectAliveFn(obj) : true;
+            // DMM 2026-11-08 dump, UnityEngine.Object.op_Implicit(Object).
+            static const auto method = Il2cppUtils::GetMethod(
+                "UnityEngine.CoreModule.dll", "UnityEngine", "Object", "op_Implicit",
+                { "UnityEngine.Object" });
+            if (!method || !method->function) return false;
+            using IsAliveFn = bool (*)(void*, void*);
+            return reinterpret_cast<IsAliveFn>(method->function)(obj, method->address);
         }
 
         void LogAssetTrace(const char* hookName, const std::string& name, void* result = nullptr, void* requestType = nullptr) {
@@ -707,29 +712,15 @@ namespace GakumasMod::Runtime {
         void* AddComponentByClass(UnityResolve::UnityType::GameObject* gameObject,
             UnityResolve::Class* componentClass) {
             if (!gameObject || !componentClass) return nullptr;
-            static auto gameObjectClass = Il2cppUtils::GetClass(
-                "UnityEngine.CoreModule.dll", "UnityEngine", "GameObject");
-            static auto addComponent = FindMethodByNameAndArgCount(gameObjectClass, "AddComponent", 1);
-            return addComponent
-                ? addComponent->Invoke<void*>(gameObject, componentClass->GetType())
-                : nullptr;
-        }
-
-        // 按名字 + **参数类型**找方法。只比参数个数是不够的：`GameObject.GetComponent` 有
-        // `(Type)` 和 `(string)` 两个单参重载，`FindMethodByNameAndArgCount` 取的是先遍历到的
-        // 那个，顺序不确定。拿错重载的后果是把 `Il2CppReflectionType*` 当 `System.String*` 传
-        // —— 而这里要用它做 INV-1 的闸门，**一个静默失效的闸门比没有闸门更糟**。
-        UnityResolve::Method* FindMethodByArgType(UnityResolve::Class* klass,
-            const std::string& methodName, const std::string& argTypeName) {
-            if (!klass) return nullptr;
-            for (const auto method : klass->methods) {
-                if (!method || method->name != methodName || method->args.size() != 1) continue;
-                const auto arg = method->args[0];
-                if (arg && arg->pType && arg->pType->name.find(argTypeName) != std::string::npos) {
-                    return method;
-                }
-            }
-            return nullptr;
+            // DMM 2026-11-08 dump, UnityEngine.GameObject.AddComponent(System.Type).
+            static const auto addComponent = Il2cppUtils::GetMethod(
+                "UnityEngine.CoreModule.dll", "UnityEngine", "GameObject", "AddComponent",
+                { "System.Type" });
+            if (!addComponent || !addComponent->function) return nullptr;
+            const auto type = componentClass->GetType();
+            if (!type) return nullptr;
+            using AddComponentFn = void* (*)(void*, void*, void*);
+            return reinterpret_cast<AddComponentFn>(addComponent->function)(gameObject, type, addComponent->address);
         }
 
         // 查一根骨上有没有某个组件。INV-1（一根骨一个求解器）的闸门要它 —— 挂之前先看，
@@ -737,16 +728,19 @@ namespace GakumasMod::Runtime {
         void* GetComponentByClass(UnityResolve::UnityType::GameObject* gameObject,
             UnityResolve::Class* componentClass) {
             if (!gameObject || !componentClass) return nullptr;
-            static auto gameObjectClass = Il2cppUtils::GetClass(
-                "UnityEngine.CoreModule.dll", "UnityEngine", "GameObject");
-            static auto getComponent = FindMethodByArgType(gameObjectClass, "GetComponent", "Type");
-            if (!getComponent) {
+            // DMM 2026-11-08 dump, UnityEngine.GameObject.GetComponent(System.Type).
+            static const auto getComponent = Il2cppUtils::GetMethod(
+                "UnityEngine.CoreModule.dll", "UnityEngine", "GameObject", "GetComponent",
+                { "System.Type" });
+            const auto type = componentClass->GetType();
+            if (!getComponent || !getComponent->function || !type) {
                 // 解析不出正确重载就**当作"已被占用"**处理（调用方会拒绝挂载），
                 // 而不是返回 nullptr 让闸门放行。
                 Log::Warn("[ModAsset] 找不到 GameObject.GetComponent(Type)，驱动器闸门无法判断，按占用处理");
                 return gameObject;
             }
-            return getComponent->Invoke<void*>(gameObject, componentClass->GetType());
+            using GetComponentFn = void* (*)(void*, void*, void*);
+            return reinterpret_cast<GetComponentFn>(getComponent->function)(gameObject, type, getComponent->address);
         }
 
         // Reliable managed List<T>.Add. UnityResolve's List::Add calls the un-inflated
@@ -789,17 +783,18 @@ namespace GakumasMod::Runtime {
         // prefab 上销毁一个组件。用 DestroyImmediate —— prefab 不在场景里，Destroy 的延迟
         // 销毁要等下一帧，而这里必须在 Instantiate 之前就把它去掉。
         void DestroyComponentImmediate(void* component) {
-            static auto method = FindMethodByNameAndArgCount(
-                Il2cppUtils::GetClass("UnityEngine.CoreModule.dll", "UnityEngine", "Object"),
-                "DestroyImmediate", 1);
-            if (component && method) method->Invoke<void>(component);
+            static const auto method = Il2cppUtils::GetMethod(
+                "UnityEngine.CoreModule.dll", "UnityEngine", "Object", "DestroyImmediate",
+                { "UnityEngine.Object" });
+            if (!component || !method || !method->function) return;
+            using DestroyFn = void (*)(void*, void*);
+            reinterpret_cast<DestroyFn>(method->function)(component, method->address);
         }
 
-        // 按类名新建一个托管对象。`Class::address` 就是 Il2CppClass*，所以不像 CreateObjectLike
+        // `Class::address` 就是 Il2CppClass*，所以不像 CreateObjectLike
         // 那样需要现成实例当模板 —— 这正是 dynamicCollider / limitInfo 这两个"建骨时还是 null"
         // 的引用字段所缺的东西。
-        void* CreateManagedObject(const char* className) {
-            const auto klass = FindClassByName(className);
+        void* CreateManagedObject(UnityResolve::Class* klass) {
             if (!klass || !klass->address) return nullptr;
             const auto obj = UnityResolve::Invoke<void*>("il2cpp_object_new", klass->address);
             if (!obj) return nullptr;
@@ -836,15 +831,25 @@ namespace GakumasMod::Runtime {
             *slot = value;
         }
 
+        const UnityResolve::Field* FindReferenceField(UnityResolve::Class* componentClass,
+            const char* fieldName, UnityResolve::Class* referenceClass) {
+            if (!componentClass || !referenceClass) return nullptr;
+            const auto field = componentClass->Get<UnityResolve::Field>(fieldName);
+            if (!field || field->static_field || field->offset <= 0 || !field->type) return nullptr;
+            const auto fieldClass = UnityResolve::Invoke<void*>("il2cpp_class_from_type", field->type->address);
+            return fieldClass && fieldClass == referenceClass->address ? field : nullptr;
+        }
+
         // 取（必要时新建）某个引用字段指向的对象。
         void* EnsureReferenceField(void* component, UnityResolve::Class* componentClass,
-            const char* fieldName, const char* className) {
-            const auto field = componentClass->Get<UnityResolve::Field>(fieldName);
+            const char* fieldName, UnityResolve::Class* referenceClass) {
+            if (!component) return nullptr;
+            const auto field = FindReferenceField(componentClass, fieldName, referenceClass);
             if (!field) return nullptr;
             const auto slot = reinterpret_cast<void**>(
                 reinterpret_cast<std::uintptr_t>(component) + field->offset);
             if (!*slot) {
-                if (const auto created = CreateManagedObject(className)) {
+                if (const auto created = CreateManagedObject(referenceClass)) {
                     SetManagedReferenceField(component, field->offset, created);
                 }
             }
@@ -915,8 +920,7 @@ namespace GakumasMod::Runtime {
 
             const auto component = AddComponentByClass(gameObject, componentClass);
             if (!component) return false;
-            const auto setting = EnsureReferenceField(component, componentClass, "setting",
-                settingName.c_str());
+            const auto setting = EnsureReferenceField(component, componentClass, "setting", settingClass);
             if (!setting) {
                 // 预检过了还失败 = 真的建不出对象。已经挂上的组件必须撤掉，不能留半成品。
                 Log::ErrorFmt("[ModAsset] %s 的 setting 建不出来，已撤掉刚挂的组件",
@@ -971,6 +975,76 @@ namespace GakumasMod::Runtime {
             return true;
         }
 
+        const UnityResolve::Field* FindSwingValueField(UnityResolve::Class* klass,
+            const char* name, const char* typeName, size_t size) {
+            if (!klass) return nullptr;
+            const auto field = klass->Get<UnityResolve::Field>(name);
+            if (!field || field->static_field || field->offset <= 0
+                || !field->type || field->type->name != typeName) return nullptr;
+
+            const auto type = UnityResolve::Invoke<void*>("il2cpp_class_from_type", field->type->address);
+            if (!type) return nullptr;
+            std::uint32_t alignment = 0;
+            const auto valueSize = UnityResolve::Invoke<int>("il2cpp_class_value_size", type, &alignment);
+            return valueSize > 0 && static_cast<size_t>(valueSize) == size ? field : nullptr;
+        }
+
+        template <typename Value>
+        Value ReadSwingValue(const void* object, const UnityResolve::Field* field) {
+            Value value{};
+            std::memcpy(&value, static_cast<const std::byte*>(object) + field->offset, sizeof(value));
+            return value;
+        }
+
+        template <typename Value>
+        void WriteSwingValue(void* object, const UnityResolve::Field* field, const Value& value) {
+            std::memcpy(static_cast<std::byte*>(object) + field->offset, &value, sizeof(value));
+        }
+
+        using SwingLimitAxis = UnityResolve::UnityType::Vector2Int;
+
+        struct SwingSidecarFields {
+            UnityResolve::Class* dynamicColliderClass;
+            UnityResolve::Class* limitClass;
+            const UnityResolve::Field* colliderType;
+            const UnityResolve::Field* collisionMask;
+            const UnityResolve::Field* radius;
+            const UnityResolve::Field* subRadius;
+            const UnityResolve::Field* useLimit;
+            std::array<const UnityResolve::Field*, 3> axes;
+
+            bool HasCollider() const { return dynamicColliderClass && colliderType && collisionMask && radius && subRadius; }
+            bool HasLimits() const { return limitClass && useLimit && axes[0] && axes[1] && axes[2]; }
+        };
+
+        const SwingSidecarFields& GetSwingSidecarFields() {
+            // DMM 2026-11-08 dump, ActorSwingDynamicBone.dynamicCollider/limitInfo,
+            // ActorSwingDynamicCollider : ActorSwingCollider, and LimitInfo.
+            static const auto fields = [] {
+                const auto dynamicCollider = Il2cppUtils::GetClass(
+                    "ActorAnimation.Runtime.dll", "ActorAnimation", "ActorSwingDynamicCollider");
+                const auto collider = Il2cppUtils::GetClass(
+                    "ActorAnimation.Runtime.dll", "ActorAnimation", "ActorSwingCollider");
+                const auto limit = Il2cppUtils::GetClass(
+                    "ActorAnimation.Runtime.dll", "ActorAnimation", "LimitInfo");
+                const auto colliderIsBase = dynamicCollider && collider && UnityResolve::Invoke<bool>(
+                    "il2cpp_class_is_assignable_from", collider->address, dynamicCollider->address);
+                return SwingSidecarFields{
+                    colliderIsBase ? dynamicCollider : nullptr,
+                    limit,
+                    FindSwingValueField(collider, "type", "ActorAnimation.ActorSwingColliderType", sizeof(std::uint8_t)),
+                    FindSwingValueField(collider, "collisionMask", "ActorAnimation.ActorSwingJobCollisionMask", sizeof(int)),
+                    FindSwingValueField(collider, "float_A", "System.Single", sizeof(float)),
+                    FindSwingValueField(collider, "float_B", "System.Single", sizeof(float)),
+                    FindSwingValueField(limit, "useLimit", "System.Int32", sizeof(int)),
+                    { FindSwingValueField(limit, "axisX", "UnityEngine.Vector2Int", sizeof(SwingLimitAxis)),
+                        FindSwingValueField(limit, "axisY", "UnityEngine.Vector2Int", sizeof(SwingLimitAxis)),
+                        FindSwingValueField(limit, "axisZ", "UnityEngine.Vector2Int", sizeof(SwingLimitAxis)) }
+                };
+            }();
+            return fields;
+        }
+
         bool InitializeActorSwingDynamicBone(void* component, UnityResolve::Class* componentClass,
             const std::optional<LocalIpBoneSwing>& swing) {
             if (!component || !componentClass) return false;
@@ -1010,36 +1084,35 @@ namespace GakumasMod::Runtime {
                 // 因此改成在活体克隆上按**骨名**补写，那要靠一张全局 name→params 表，两个 mod
                 // 用了同名骨就会互相覆盖参数（也可能把碰巧同名的原版骨当成 mod 骨改写）。
                 // 现在自己 new 出来当场写完，那张全局表和整趟活体补写都不需要了。
-                // 布局取自 il2cpp：ActorSwingCollider = type@16 collisionMask@20 vec3_A@24
-                // vec3_B@36 float_A@48 float_B@52；LimitInfo = useLimit@16 axisX@20 axisY@28 axisZ@36。
                 if (swing->colliderRadius >= 0.0f) {
-                    if (const auto collider = EnsureReferenceField(
-                        component, componentClass, "dynamicCollider", "ActorSwingDynamicCollider")) {
-                        const auto at = reinterpret_cast<std::uintptr_t>(collider);
-                        *reinterpret_cast<int*>(at + 16) = swing->colliderType;
-                        *reinterpret_cast<int*>(at + 20) = swing->collisionMask;
-                        *reinterpret_cast<float*>(at + 48) = swing->colliderRadius;
-                        *reinterpret_cast<float*>(at + 52) = swing->colliderRadiusSub;
+                    const auto& fields = GetSwingSidecarFields();
+                    const auto collider = fields.HasCollider() ? EnsureReferenceField(
+                        component, componentClass, "dynamicCollider", fields.dynamicColliderClass) : nullptr;
+                    if (collider) {
+                        WriteSwingValue(collider, fields.colliderType, static_cast<std::uint8_t>(swing->colliderType));
+                        WriteSwingValue(collider, fields.collisionMask, swing->collisionMask);
+                        WriteSwingValue(collider, fields.radius, swing->colliderRadius);
+                        WriteSwingValue(collider, fields.subRadius, swing->colliderRadiusSub);
                     }
                     else {
                         Log::Warn("[ModAsset] ActorSwing dynamicCollider unavailable; 该骨没有碰撞体");
                     }
                 }
                 if (swing->useLimit >= 0) {
-                    if (const auto limitInfo = EnsureReferenceField(
-                        component, componentClass, "limitInfo", "LimitInfo")) {
-                        const auto at = reinterpret_cast<std::uintptr_t>(limitInfo);
-                        *reinterpret_cast<int*>(at + 16) = swing->useLimit;
-                        for (int axis = 0; axis < 3; ++axis) {
-                            *reinterpret_cast<int*>(at + 20 + axis * 8) = swing->limit[axis][0];
-                            *reinterpret_cast<int*>(at + 24 + axis * 8) = swing->limit[axis][1];
+                    const auto& fields = GetSwingSidecarFields();
+                    const auto limitInfo = fields.HasLimits() ? EnsureReferenceField(
+                        component, componentClass, "limitInfo", fields.limitClass) : nullptr;
+                    if (limitInfo) {
+                        WriteSwingValue(limitInfo, fields.useLimit, swing->useLimit);
+                        for (size_t axis = 0; axis < fields.axes.size(); ++axis) {
+                            WriteSwingValue(limitInfo, fields.axes[axis],
+                                SwingLimitAxis(swing->limit[axis][0], swing->limit[axis][1]));
                         }
                     }
+                    else {
+                        Log::Warn("[ModAsset] ActorSwing limitInfo unavailable; angular limits skipped");
+                    }
                 }
-                // dynamicCollider 是引用字段，SetDefaultValues 已经建好实例（护士服字段 dump
-                // 里非空），所以只填它的字段，不用自己 new。float_A=半径、float_B=次半径
-                // (真实裙摆授权 float_A 0.024~0.03 / float_B 0.05)。
-                // 碰撞体这里写不了：dynamicCollider 此刻还是 null（SetDefaultValues 不建它）。
             }
 
             const ActorSwingInitialTransform initial{
@@ -1124,6 +1197,11 @@ namespace GakumasMod::Runtime {
                 : nullptr;
             if (!boneClass || !rootGameObject || !IsNativeObjectAlive(rootGameObject)) return;
             const auto modBoneNames = SnapshotCreatedActorSwingBoneNames();
+            const auto& fields = GetSwingSidecarFields();
+            const auto limitReference = fields.HasLimits()
+                ? FindReferenceField(boneClass, "limitInfo", fields.limitClass) : nullptr;
+            const auto colliderReference = fields.HasCollider()
+                ? FindReferenceField(boneClass, "dynamicCollider", fields.dynamicColliderClass) : nullptr;
             const auto readFloat = [&](void* bone, const char* name) {
                 const auto field = boneClass->Get<UnityResolve::Field>(name);
                 return field ? *reinterpret_cast<float*>(
@@ -1137,22 +1215,22 @@ namespace GakumasMod::Runtime {
                 if (const auto field = boneClass->Get<UnityResolve::Field>("<hierarchyDepth>k__BackingField")) {
                     depth = *reinterpret_cast<int*>(reinterpret_cast<std::uintptr_t>(bone) + field->offset);
                 }
-                if (const auto field = boneClass->Get<UnityResolve::Field>("limitInfo")) {
-                    if (const auto limitInfo = *reinterpret_cast<void**>(
-                        reinterpret_cast<std::uintptr_t>(bone) + field->offset)) {
-                        const auto at = reinterpret_cast<std::uintptr_t>(limitInfo);
-                        useLimit = *reinterpret_cast<int*>(at + 16);
-                        for (int i = 0; i < 6; ++i) limits[i] = *reinterpret_cast<int*>(at + 20 + i * 4);
+                if (limitReference) {
+                    if (const auto limitInfo = ReadSwingValue<void*>(bone, limitReference)) {
+                        useLimit = ReadSwingValue<int>(limitInfo, fields.useLimit);
+                        for (size_t axis = 0; axis < fields.axes.size(); ++axis) {
+                            const auto range = ReadSwingValue<SwingLimitAxis>(limitInfo, fields.axes[axis]);
+                            limits[axis * 2] = range.m_X;
+                            limits[axis * 2 + 1] = range.m_Y;
+                        }
                     }
                 }
                 float colliderRadius = -1.0f;
                 int collisionMask = 0;
-                if (const auto field = boneClass->Get<UnityResolve::Field>("dynamicCollider")) {
-                    if (const auto collider = *reinterpret_cast<void**>(
-                        reinterpret_cast<std::uintptr_t>(bone) + field->offset)) {
-                        const auto at = reinterpret_cast<std::uintptr_t>(collider);
-                        collisionMask = *reinterpret_cast<int*>(at + 20);
-                        colliderRadius = *reinterpret_cast<float*>(at + 48);
+                if (colliderReference) {
+                    if (const auto collider = ReadSwingValue<void*>(bone, colliderReference)) {
+                        collisionMask = ReadSwingValue<int>(collider, fields.collisionMask);
+                        colliderRadius = ReadSwingValue<float>(collider, fields.radius);
                     }
                 }
                 Log::InfoFmt("[ModAsset] ActorSwing live bone %s: depth=%d damping=%.3f stiffness=%.4f spring=%.3f pendulum=%.4f pendulumRange=%.3f mass=%.3f wind=%.3f rootWeight=%.3f useLimit=%d limit=[%d,%d][%d,%d][%d,%d] colliderRadius=%.4f collisionMask=%d",
@@ -1457,11 +1535,8 @@ namespace GakumasMod::Runtime {
                     initializeData, "swingDynamicBones");
                 const auto transforms = initDataClass->GetValue<UnityResolve::UnityType::List<void*>*>(
                     initializeData, "initialTransforms");
-                // Only fields this class actually declares.  `swingChainLayers` lives on
-                // `IActorAnimationRigData`, not here — reading it by name returned a garbage
-                // pointer and dereferencing it crashed the game during loading.  `GetValue` by
-                // name cannot fail loudly, so the field list has to be checked against the dump
-                // before the call, not after the crash.
+                // DMM 2026-11-08 dump, CampusActorAnimationInitializeData.swingDynamicBones/initialTransforms.
+                // The rig's swingChainLayers field belongs to IActorAnimationRigData.
                 Log::WarnFmt("[ModAsset] Swing lists the game collected: swingDynamicBones=%d initialTransforms=%d",
                     bones ? bones->size : -1, transforms ? transforms->size : -1);
             }
@@ -2190,20 +2265,25 @@ namespace GakumasMod::Runtime {
             return text ? text->ToString() : std::string{};
         }
 
+        void* InstantiateUnityObject(void* obj) {
+            using CloneFn = void* (*)(void*);
+            static const auto cloneSingle = reinterpret_cast<CloneFn>(
+                Il2cppUtils::il2cpp_resolve_icall("UnityEngine.Object::Internal_CloneSingle(UnityEngine.Object)"));
+            if (const auto clone = cloneSingle ? cloneSingle(obj) : nullptr) return clone;
+
+            // DMM 2026-11-08 dump, UnityEngine.Object.Instantiate(Object).
+            static const auto method = Il2cppUtils::GetMethod(
+                "UnityEngine.CoreModule.dll", "UnityEngine", "Object", "Instantiate",
+                { "UnityEngine.Object" });
+            if (!method || !method->function) return nullptr;
+            using InstantiateFn = void* (*)(void*, void*);
+            return reinterpret_cast<InstantiateFn>(method->function)(obj, method->address);
+        }
+
         void* CloneUnityObject(void* obj, const std::string& sourceName, const size_t rendererIndex) {
             if (!obj) return nullptr;
 
-            using CloneFn = void* (*)(void*);
-            static auto Object_InternalCloneSingle = reinterpret_cast<CloneFn>(
-                Il2cppUtils::il2cpp_resolve_icall("UnityEngine.Object::Internal_CloneSingle(UnityEngine.Object)"));
-
-            auto clone = Object_InternalCloneSingle ? Object_InternalCloneSingle(obj) : nullptr;
-            if (!clone) {
-                static auto Object_Instantiate = reinterpret_cast<CloneFn>(
-                    Il2cppUtils::GetMethodPointer("UnityEngine.CoreModule.dll", "UnityEngine", "Object",
-                        "Instantiate", { "UnityEngine.Object" }));
-                clone = Object_Instantiate ? Object_Instantiate(obj) : nullptr;
-            }
+            const auto clone = InstantiateUnityObject(obj);
             if (!clone) {
                 Log::ErrorFmt("[ModAsset] Failed to clone mod mesh: %s renderer=%zu sourceMesh=%p",
                     sourceName.c_str(),
@@ -2404,38 +2484,33 @@ namespace GakumasMod::Runtime {
             return current->GetGameObject();
         }
 
-        UnityResolve::UnityType::Vector3 InverseTransformPoint(void* transform, const UnityResolve::UnityType::Vector3& position) {
-            static auto method = UnityResolve::Get("UnityEngine.CoreModule.dll")
-                ->Get("Transform")
-                ->Get<UnityResolve::Method>("InverseTransformPoint");
-            return transform && method ? method->Invoke<UnityResolve::UnityType::Vector3>(transform, position) : UnityResolve::UnityType::Vector3{};
+        struct MeshTransformMethods {
+            const UnityResolve::Method* transformPoint;
+            const UnityResolve::Method* inverseTransformPoint;
+            const UnityResolve::Method* transformDirection;
+            const UnityResolve::Method* inverseTransformDirection;
+        };
+
+        const MeshTransformMethods& GetMeshTransformMethods() {
+            // DMM 2026-11-08 dump, UnityEngine.Transform point/direction Vector3 overloads.
+            static const auto methods = [] {
+                const auto resolve = [](const char* name) {
+                    const auto method = Il2cppUtils::GetMethod(
+                        "UnityEngine.CoreModule.dll", "UnityEngine", "Transform", name,
+                        { "UnityEngine.Vector3" });
+                    return method && method->function ? method : nullptr;
+                };
+                return MeshTransformMethods{ resolve("TransformPoint"), resolve("InverseTransformPoint"),
+                    resolve("TransformDirection"), resolve("InverseTransformDirection") };
+            }();
+            return methods;
         }
 
-        UnityResolve::UnityType::Vector3 TransformPoint(void* transform, const UnityResolve::UnityType::Vector3& position) {
-            static auto method = UnityResolve::Get("UnityEngine.CoreModule.dll")
-                ->Get("Transform")
-                ->Get<UnityResolve::Method>("TransformPoint");
-            return transform && method ? method->Invoke<UnityResolve::UnityType::Vector3>(transform, position) : UnityResolve::UnityType::Vector3{};
-        }
-
-        UnityResolve::UnityType::Vector3 InverseTransformDirection(
-            void* transform, const UnityResolve::UnityType::Vector3& direction) {
-            static auto method = UnityResolve::Get("UnityEngine.CoreModule.dll")
-                ->Get("Transform")
-                ->Get<UnityResolve::Method>("InverseTransformDirection");
-            return transform && method
-                ? method->Invoke<UnityResolve::UnityType::Vector3>(transform, direction)
-                : UnityResolve::UnityType::Vector3{};
-        }
-
-        UnityResolve::UnityType::Vector3 TransformDirection(
-            void* transform, const UnityResolve::UnityType::Vector3& direction) {
-            static auto method = UnityResolve::Get("UnityEngine.CoreModule.dll")
-                ->Get("Transform")
-                ->Get<UnityResolve::Method>("TransformDirection");
-            return transform && method
-                ? method->Invoke<UnityResolve::UnityType::Vector3>(transform, direction)
-                : UnityResolve::UnityType::Vector3{};
+        UnityResolve::UnityType::Vector3 ApplyTransform(const UnityResolve::Method* method,
+            void* transform, UnityResolve::UnityType::Vector3 value) {
+            using Vector = UnityResolve::UnityType::Vector3;
+            using TransformFn = Vector (*)(void*, Vector, void*);
+            return reinterpret_cast<TransformFn>(method->function)(transform, value, method->address);
         }
 
         UnityArray<UnityResolve::UnityType::Vector3>* GetMeshNormals(void* mesh) {
@@ -3589,7 +3664,9 @@ namespace GakumasMod::Runtime {
                     // rotations already use.  Converted to the hips' parent frame here so the
                     // per-frame code can stay a plain local-position delta.
                     const auto parent = gameBone->GetParent();
-                    if (originalBindposes && parent) {
+                    const auto& transforms = GetMeshTransformMethods();
+                    if (originalBindposes && parent && rendererTransform
+                        && transforms.transformPoint && transforms.inverseTransformPoint) {
                         // No general inverse needed: a bindpose is rigid, so its inverse has
                         // translation -R^T*t.  This struct's ROW is Unity's COLUMN (see
                         // RotationOfMatrix), which puts R at m[c][r] and t at m[3][0..2].
@@ -3602,8 +3679,8 @@ namespace GakumasMod::Runtime {
                             for (int r = 0; r < 3; ++r) sum += bindpose.m[i][r] * bindpose.m[3][r];
                             *axis[i] = -sum;
                         }
-                        hipsBindposeRestLocal = InverseTransformPoint(
-                            parent, TransformPoint(rendererTransform, restInRenderer));
+                        hipsBindposeRestLocal = ApplyTransform(transforms.inverseTransformPoint, parent,
+                            ApplyTransform(transforms.transformPoint, rendererTransform, restInRenderer));
                         hipsBindposeRestKnown = true;
                     }
                 }
@@ -4197,6 +4274,10 @@ namespace GakumasMod::Runtime {
                 if (g_transformedMeshSet.contains(modMesh)) return true;
             }
 
+            const auto& transforms = GetMeshTransformMethods();
+            if (!transforms.transformPoint || !transforms.inverseTransformPoint
+                || !transforms.transformDirection || !transforms.inverseTransformDirection) return false;
+
             const auto originalTransform = GetComponentTransform(originalRenderer);
             const auto modTransform = GetComponentTransform(modRenderer);
             const auto vertices = GetMeshVertices(modMesh);
@@ -4212,8 +4293,9 @@ namespace GakumasMod::Runtime {
 
             for (std::uintptr_t i = 0; i < vertices->max_length; ++i) {
                 const auto modLocal = vertices->At(static_cast<unsigned int>(i));
-                const auto world = TransformPoint(modTransform, modLocal);
-                vertices->At(static_cast<unsigned int>(i)) = InverseTransformPoint(originalTransform, world);
+                const auto world = ApplyTransform(transforms.transformPoint, modTransform, modLocal);
+                vertices->At(static_cast<unsigned int>(i)) =
+                    ApplyTransform(transforms.inverseTransformPoint, originalTransform, world);
             }
 
             // Normals and tangents live in the same space as the positions, so
@@ -4226,10 +4308,10 @@ namespace GakumasMod::Runtime {
             size_t normalCount = 0;
             if (const auto normals = GetMeshNormals(modMesh)) {
                 for (std::uintptr_t i = 0; i < normals->max_length; ++i) {
-                    const auto world = TransformDirection(
+                    const auto world = ApplyTransform(transforms.transformDirection,
                         modTransform, normals->At(static_cast<unsigned int>(i)));
                     normals->At(static_cast<unsigned int>(i)) =
-                        InverseTransformDirection(originalTransform, world);
+                        ApplyTransform(transforms.inverseTransformDirection, originalTransform, world);
                 }
                 SetMeshNormals(modMesh, normals);
                 normalCount = static_cast<size_t>(normals->max_length);
@@ -4241,8 +4323,8 @@ namespace GakumasMod::Runtime {
                     auto& tangent = tangents->At(static_cast<unsigned int>(i));
                     const UnityResolve::UnityType::Vector3 direction{
                         tangent.x, tangent.y, tangent.z };
-                    const auto world = TransformDirection(modTransform, direction);
-                    const auto local = InverseTransformDirection(originalTransform, world);
+                    const auto world = ApplyTransform(transforms.transformDirection, modTransform, direction);
+                    const auto local = ApplyTransform(transforms.inverseTransformDirection, originalTransform, world);
                     // w carries the bitangent sign, not a coordinate.
                     tangent = { local.x, local.y, local.z, tangent.w };
                 }
@@ -4891,21 +4973,7 @@ namespace GakumasMod::Runtime {
             const size_t rendererIndex, const size_t materialIndex) {
             if (!material) return nullptr;
 
-            using CloneFn = void* (*)(void*);
-            static auto Object_InternalCloneSingle = reinterpret_cast<CloneFn>(
-                Il2cppUtils::il2cpp_resolve_icall("UnityEngine.Object::Internal_CloneSingle(UnityEngine.Object)"));
-            auto clone = Object_InternalCloneSingle ? Object_InternalCloneSingle(material) : nullptr;
-
-            if (!clone) {
-                static auto Object_Instantiate = Il2cppUtils::GetMethod(
-                    "UnityEngine.CoreModule.dll", "UnityEngine", "Object", "Instantiate",
-                    { "UnityEngine.Object" });
-                if (Object_Instantiate && Object_Instantiate->function) {
-                    using InstantiateFn = void* (*)(void*, void*);
-                    clone = reinterpret_cast<InstantiateFn>(Object_Instantiate->function)(
-                        material, Object_Instantiate->address);
-                }
-            }
+            const auto clone = InstantiateUnityObject(material);
             if (!clone) {
                 Log::ErrorFmt("[ModAsset] Failed to clone private material: %s renderer=%zu slot=%zu material=%p",
                     sourceName.c_str(), rendererIndex, materialIndex, material);
@@ -5758,7 +5826,6 @@ namespace GakumasMod::Runtime {
                 handle = iter->second;
                 g_runtimeMeshHandles.erase(iter);
             }
-            if (handle) UnityResolve::Invoke<void>("il2cpp_gchandle_free", handle);
             {
                 std::lock_guard meshLock(g_runtimeMeshHandleMutex);
                 g_transformedMeshSet.erase(mesh);
@@ -5768,12 +5835,17 @@ namespace GakumasMod::Runtime {
             // native Unity object: its vertex/skin arrays stay allocated until
             // something destroys it, which is why releasing the handle alone
             // left memory climbing one ~16 MB clone per toggle.
-            static auto Object_Destroy = reinterpret_cast<void (*)(void*)>(
-                Il2cppUtils::GetMethodPointer("UnityEngine.CoreModule.dll", "UnityEngine",
-                    "Object", "Destroy", { "UnityEngine.Object" }));
-            if (Object_Destroy) Object_Destroy(mesh);
+            // DMM 2026-11-08 dump, UnityEngine.Object.Destroy(Object).
+            static const auto destroy = Il2cppUtils::GetMethod(
+                "UnityEngine.CoreModule.dll", "UnityEngine", "Object", "Destroy", { "UnityEngine.Object" });
+            const auto canDestroy = destroy && destroy->function;
+            if (canDestroy) {
+                using DestroyFn = void (*)(void*, void*);
+                reinterpret_cast<DestroyFn>(destroy->function)(mesh, destroy->address);
+            }
+            if (handle) UnityResolve::Invoke<void>("il2cpp_gchandle_free", handle);
             Log::InfoFmt("[ModAsset] Released hot-applied mesh clone: mesh=%p destroyed=%d",
-                mesh, Object_Destroy ? 1 : 0);
+                mesh, canDestroy ? 1 : 0);
         }
 
         // Put the vanilla textures back on whatever materials the renderer is

@@ -141,10 +141,18 @@ public:
 		}
 
 		template <typename RType>
-		auto GetValue(void* obj, const std::string& name) -> RType { return *reinterpret_cast<RType*>(reinterpret_cast<uintptr_t>(obj) + Get<Field>(name)->offset); }
+		auto GetValue(void* obj, const std::string& name) -> RType {
+			const auto field = Get<Field>(name);
+			if (!obj || !field || field->static_field || field->offset <= 0) return RType{};
+			return *reinterpret_cast<RType*>(reinterpret_cast<uintptr_t>(obj) + field->offset);
+		}
 
 		template <typename RType>
-		auto SetValue(void* obj, const std::string& name, RType value) -> void { return *reinterpret_cast<RType*>(reinterpret_cast<uintptr_t>(obj) + Get<Field>(name)->offset) = value; }
+		auto SetValue(void* obj, const std::string& name, RType value) -> void {
+			const auto field = Get<Field>(name);
+			if (!obj || !field || field->static_field || field->offset <= 0) return;
+			*reinterpret_cast<RType*>(reinterpret_cast<uintptr_t>(obj) + field->offset) = value;
+		}
 
 		// UnityType::CsType*
 		[[nodiscard]] auto GetType() -> void* {
@@ -737,7 +745,9 @@ private:
 				if ((field = Invoke<void*>("il2cpp_class_get_fields", pKlass, &iter))) {
 					const auto pField = new Field{ .address = field, .name = Invoke<const char*>("il2cpp_field_get_name", field), .type = new Type{.address = Invoke<void*>("il2cpp_field_get_type", field)}, .klass = klass, .offset = Invoke<int>("il2cpp_field_get_offset", field), .static_field = false, .vTable = nullptr };
 					int        tSize{};
-					pField->static_field = pField->offset <= 0;
+					constexpr unsigned int fieldAttributeStatic = 0x0010;
+					pField->static_field = pField->offset <= 0
+						|| (Invoke<unsigned int>("il2cpp_field_get_flags", field) & fieldAttributeStatic) != 0;
 					pField->type->name = Invoke<const char*>("il2cpp_type_get_name", pField->type->address);
 					pField->type->size = -1;
 					klass->fields.push_back(pField);

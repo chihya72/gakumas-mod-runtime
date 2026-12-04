@@ -82,6 +82,25 @@ namespace GakumasMod::Il2cppUtils {
         return klass;
     }
 
+    inline UnityResolve::Method* FindMethodExact(UnityResolve::Class* klass,
+        const std::string& name, const std::vector<std::string>& args) {
+        if (!klass) return nullptr;
+        UnityResolve::Method* match = nullptr;
+        for (const auto method : klass->methods) {
+            if (!method || method->name != name || method->args.size() != args.size()) continue;
+
+            size_t index = 0;
+            for (; index < args.size(); ++index) {
+                const auto arg = method->args[index];
+                if (!arg || !arg->pType || arg->pType->name != args[index]) break;
+            }
+            if (index != args.size()) continue;
+            if (match && method->address != match->address) return nullptr;
+            match = method;
+        }
+        return match;
+    }
+
     // `optional=true` 用于**找不到也照常工作**的方法（调用处 null 判过、有降级路径）。
     // 那种情况按 Error 记是假警报：发行版被裁掉的 API 每次启动都刷一条 ERROR，
     // 而"日志里有 error 就得看一眼"这条规矩会被这几行磨钝 —— 本项目吃过
@@ -95,7 +114,9 @@ namespace GakumasMod::Il2cppUtils {
         const auto klass = GetClass(assemblyName, nameSpaceName, className);
         if (!klass) return nullptr;
 
-        const auto method = klass->Get<UnityResolve::Method>(methodName, args);
+        const auto method = args.empty()
+            ? klass->Get<UnityResolve::Method>(methodName)
+            : FindMethodExact(klass, methodName, args);
         if (!method) {
             const char* format = "[ModAsset] Method not found: %s::%s.%s";
             if (optional) {
