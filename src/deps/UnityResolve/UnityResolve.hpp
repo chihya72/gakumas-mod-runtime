@@ -552,34 +552,30 @@ public:
 	 */
 	template <typename Return, typename... Args>
 	static auto Invoke(const std::string& funcName, Args... args) -> Return {
-		static std::mutex mutex{};
-		std::lock_guard   lock(mutex);
-
-		// 检查函数是否已经获取地址, 没有则自动获取
+		void* address = nullptr;
+		{
+			std::lock_guard lock(addressMutex_);
+			auto& cached = address_[funcName];
+			if (!cached) {
 #if WINDOWS_MODE
-		if (!address_.contains(funcName) || !address_[funcName]) address_[funcName] = static_cast<void*>(GetProcAddress(static_cast<HMODULE>(hmodule_), funcName.c_str()));
-#elif  ANDROID_MODE || LINUX_MODE
-		if (address_.find(funcName) == address_.end() || !address_[funcName]) {
-            auto xdlAddr = xdl_sym(hmodule_, funcName.c_str(), NULL);
-            if (!xdlAddr) {
-                address_[funcName] = dlsym(hmodule_, funcName.c_str());
-            }
-            else {
-                address_[funcName] = xdlAddr;
-            }
-		}
+				cached = reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(hmodule_), funcName.c_str()));
+#elif ANDROID_MODE || LINUX_MODE
+				cached = xdl_sym(hmodule_, funcName.c_str(), nullptr);
+				if (!cached) cached = dlsym(hmodule_, funcName.c_str());
 #endif
+			}
+			address = cached;
+		}
 
-		if (address_[funcName] != nullptr) {
+		if (address) {
 			try {
-				return reinterpret_cast<Return(UNITY_CALLING_CONVENTION*)(Args...)>(address_[funcName])(args...);
+				return reinterpret_cast<Return(UNITY_CALLING_CONVENTION*)(Args...)>(address)(args...);
 			}
 			catch (...) {
 				std::cout << funcName << " Invoke Error\n";
-				Return();
 			}
 		}
-		Return();
+		return Return();
 	}
 
 	inline static std::vector<Assembly*> assembly;
@@ -2698,6 +2694,7 @@ private:
 	inline static Mode                                   mode_{};
 	inline static void* hmodule_;
 	inline static bool lazyInit_;
+	inline static std::mutex addressMutex_{};
 	inline static std::unordered_map<std::string, void*> address_{};
 	inline static void* pDomain{};
 };
