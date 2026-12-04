@@ -50,8 +50,7 @@ gakumas-mod/mods/<mod-id>/mod.json
 }
 ```
 
-这里的 `version` 是单个 Mod 包自己的版本号，不是 Runtime 插件版本；当前 Runtime
-发布版本为 `1.0.0`。
+这里的 `version` 是单个 Mod 包自己的版本号。`runtimeProtocol` 表示 Manifest 与 Runtime 的兼容版本。
 
 ## 字段
 
@@ -64,11 +63,92 @@ gakumas-mod/mods/<mod-id>/mod.json
 | `bundle` | 相对当前 Mod 目录的 AssetBundle 路径 |
 | `asset` | bundle 内资源路径 |
 | `type` | 当前主路径为 `GameObject` |
+| `mode` | `graft` 为默认的网格嫁接。`native` 让游戏加载完整的原生装配 prefab，需要顶层 `runtimeProtocol: 2` |
 | `renderers` | 原 renderer 与 Mod renderer 的明确配对。每项可带自己的 `skeleton`（该 renderer 的骨架 sidecar，1.2.1 起生效；发型 + 发饰同包时两份骨数不同，发饰必须用自己那份），不带则沿用顶层 `skeleton` |
 | `replaceMaterials` | 是否直接替换材质；通常保持 `false` 并使用贴图规则 |
 | `textures` | renderer、材质槽、shader property 与 Texture2D 资源的映射 |
 | `skeleton` | 可选。bundle 内骨架 sidecar（`TextAsset`）的资源路径；声明后 runtime 按 sidecar 建真实骨链，不再走旧的按名 remap 分支。兼容旧别名 `skeletonAsset` |
 | `transparentMaterials` | 可选。给渲染器追加原版没有的半透明材质段，见下一节 |
+
+## 原生装配（`mode: "native"`）
+
+```json
+{
+  "schemaVersion": 2,
+  "runtimeProtocol": 2,
+  "id": "example-native-hair",
+  "name": "Example Native Hair",
+  "version": "0.1.0",
+  "enabled": true,
+  "replacements": [
+    {
+      "mode": "native",
+      "source": "mdl_chr_example-hair-0000_hair",
+      "part": "hair",
+      "bundle": "example-native-hair.bundle"
+    }
+  ]
+}
+```
+
+- `source` 填游戏请求的短资源名，包含 `mdl_chr_` 前缀和与 `part` 一致的 `_body`、`_hair`
+  或 `_face` 后缀。Bundle 的资源地址与 prefab 根 `GameObject.name` 都须等于 `source`。
+  在 Unity 构建时可用 `AssetBundleBuild.addressableNames` 明确指定该短名。`asset` 可省略，
+  显式填写时同样使用 `source`。`type` 默认 `GameObject`。
+- `bundle` 指向当前 Mod 的 Windows x64 AssetBundle。为本地 Bundle 使用独立的内部 Bundle 名称，
+  并匹配目标客户端的 Unity 版本及渲染管线。Mod 的自有依赖须随 Bundle 构建，外部依赖须在加载时
+  已能解析。检查用到的 `MonoBehaviour` 的程序集、命名空间、类名与字段序列化类型。
+- 材质、蒙皮与 Swing 数据直接序列化在 prefab 中。`renderers`、`skeleton`、贴图覆盖、
+  `transparentMaterials` 等 graft 字段在此模式下不参与装配。省略 `replaceWholeObject` 和
+  `attachToOriginal`。只支持 Manifest 协议 1 的 Runtime 会拒绝这份 Manifest。
+
+### Prefab 结构与引用
+
+| 部位 | 导出时保留的结构 |
+|---|---|
+| Body | 根下的 `Move`、`Reference`、身体骨架（包括 `Hips`、`Head`）、IK/LookAt 及服装使用的挂点。`Geo_Body` 的 `SkinnedMeshRenderer` 引用网格、材质、`rootBone` 与按 bindpose 顺序排列的 `bones`。 |
+| Hair | 根下的 `Geo_Hair`、有发饰时的 `Geo_HairProp`，以及独立的 `Head_Hair` 骨树。各 renderer 序列化自己的 `rootBone`、`bones`、网格、bindpose 和材质槽。`Head_Hair` 节点本身需可作为骨连接点。 |
+| Face | `Head_Face` 骨树，以及 `VLSkinningRenderer` 的 `MeshFilter`/`MeshRenderer`。根上的 `VLActorFaceModel` 绑定 `mesh`、`sharedMaterials`、`renderingLayerMask`、`rootBone`、`bones`、`bindposes`、`localBounds`、`boneWeightAndIndices`、`blendShapes` 和 `blendShapeWeights`。保留源目标用到的 `CampusActorTalkModel`、`CampusActorFaceCorrection`、`CampusActorEyeHighlight` 与其引用。 |
+
+骨节点保留源部件的连接命名和相对变换，蒙皮网格的索引、权重和 bindpose 与各自 renderer 或 face
+组件的骨数组对应。游戏通过根名的最后一段生成 `Root_Body`、`Root_Hair`、`Root_Face`，
+实例化后添加 `CampusActorModelParts`，再将 `Head_Hair`、`Head_Face` 接到共用的 `Head`。
+使用目标部件的根 GameObject layer，游戏会向子节点应用该 layer。
+（DMM 2026-11-08 dump：`VLActorDefine.GetPartsId`、`VLDefaultActorController.BuildModel`、
+`VLActorModelParts.ProcessBones`、`VLActorController.AddParts`。）
+
+面部的绑定顶点需包含 `vertexIndex` 与 `basePosition`，修正组件保留 `faceModel`、`target`、
+`curves`、`blendShapeIndices`，眼部高光组件保留 `target` 和 `blendShapes` 索引与值。
+（DMM 2026-11-08 dump：`VLActorFaceModel.Setup`、`SetupBindVertices`、
+`CampusActorController.InitializeFacial`、`InitializeTalk`、`UpdateHighLightMaterial`。）
+
+需要 Swing 的节点序列化 `ActorAnimation.Runtime` 中实际的 `ActorSwingChain` 和相应骨、碰撞体组件。
+设置 `rootBones`，以及 `chains.layers` 各项的 `active`、`around`、`radius`、`smoothing`、`bones`。
+动态骨的 `dynamicCollider`、`referenceLimitInfo.bone`、`limitInfo`、`modelingTransform` 与静态骨的
+`staticCollider` 等引用指向实际组件或 Transform，保留碰撞标签和约束数值。
+（DMM 2026-11-08 dump：`CampusActorModelParts.OnRegisterBone`、`CampusActorAnimationRig.RegisterBones`、
+`CampusActorAnimationJob.CreateSwingSkeleton`、`ActorSwingChain.UpdateHierarchyDepth`。）
+
+序列化与 Actor 渲染兼容的材质、shader 及贴图引用，保留目标所需的材质名（如 `m_fce`）、槽位与遮罩。
+装配后游戏负责实例材质、部位和角色的 `renderingLayerMask`、probe anchor、`_DITHER_ALPHA`、
+`_ActorIndex` 及角色颜色、头发方向和面部反射参数。占位 shader 不具备这些渲染能力。
+（DMM 2026-11-08 dump：`CampusActorController.InitializeRenderer`、`UpdateMaterialInfos`、
+`CampusActorModelParts.InitializeCampusMaterials`、`VLDefaultActorController.UpdateMaterial`。）
+
+### 加载与切换
+
+`CampusActorUtility.CreateActorDescriptor` 从 Costume 的身体资源关联和 CostumeHead 的 `faceAssetId`、
+`hairAssetId` 得到各部位的资源名。Octo 的 `GetAssetBundleItemByName` 按该原名查询游戏清单。
+Runtime 在 Unity 的 typed `LoadAsset_Internal` /
+`LoadAssetAsync_Internal` 将这次 `GameObject` 请求导向本地 Bundle，异步路径返回 Unity 创建的真实
+请求。首次请求同步预检本地 Bundle 的地址、类型与根名。预检失败或无法创建 Mod 请求时，沿用原版请求。
+（DMM 2026-11-08 dump：`CampusActorUtility.CreateActorDescriptor`、`CampusActorController.ActorLoadAsync`、
+`Octo.AssetKeeper.LoadAsset<T>`、`Octo.Data.DataManager.GetAssetBundleItemByName`、
+`Octo.Asset.AssetBundleOperator.LoadAssetAsync<T>`、`Octo.LoadRequest<T>.get_asset`。）
+
+开关在后续资源请求生效。Octo 和场景可以继续持有旧 prefab 或实例，完整切换请重启游戏。
+单一 body 或 hair 目标可用管理器切换。Face 或多个逻辑目标可在 `mod.json` 设置 `enabled` 后启动。
+Validator/Doctor 检查 Manifest 字段与文件，prefab 结构和游戏表现须在 Windows 客户端验证。
 
 ## 半透明材质段（`transparentMaterials`）
 
@@ -174,8 +254,8 @@ runtime 读到一条后：从 `gakumas-mod/gmi_shaders.bundle` 取 `Gmi/Transpar
 > 半句是错的**——实测游戏自己的裙摆链 `layer[4]` 里就有 `LeftBackSkirt5_S_End`。要补 tip
 > 这个结论不变，但理由是「多一节多一层」，不是「防止真正该摆的那根被当 tip 排除」。
 
-`mod.json` 顶层也会带一份同值的 `runtimeProtocol` / `buildId`。顶层 `runtimeProtocol` 若存在，
-runtime 会要求它是整数 `1`；缺失时兼容旧包。sidecar 中的 `runtimeProtocol` / `buildId` 是骨架
+`mod.json` 顶层也可携带 `runtimeProtocol` / `buildId`。Manifest 顶层接受整数 `1` 或 `2`，缺失时
+兼容协议 1。Manifest 协议与下文的 sidecar 协议独立。sidecar 中的 `runtimeProtocol` / `buildId` 是骨架
 契约的硬校验，顶层 `buildId` 供离线校验工具与 sidecar 比对。
 
 GakumasMI 插件导出时自动生成 sidecar；**手写 manifest 时这三个字段最容易漏**。
@@ -303,6 +383,7 @@ API 切换成功时先更新当前会话有效 replacement map，再原子写回
 - 新增摇物骨/链只在 prefab graft 与角色初始化阶段进入 Animation Rig；对已经初始化的活体直接
   热 ON 不会补建新链，必须重新进入场景。
 
+原生装配的开关适用于后续资源请求；已缓存或实例化的原生部件可通过重启游戏重新装配。
 整对象替换和附加式规则暂不保证即时逆转；它们可能需要重新选择资源、重进场景或重启。
 热开关改变的是 Manifest 状态与 Runtime 会话，不会把 AssetBundle 改成启动时全部预加载；
 资源仍按请求懒加载。

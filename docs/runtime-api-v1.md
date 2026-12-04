@@ -44,7 +44,7 @@ GmrResult GMR_CALL GmrGetRuntimeApiV1(GmrRuntimeApiV1* output);
 | `configuredEnabled` | 当前 Manifest 保存的 `enabled` |
 | `registeredThisSession` | 当前会话有效 replacement map 是否注册该 Mod |
 | `appliedThisSession` | Runtime 是否记录到本次会话应用；当前仍需补齐所有真实应用点 |
-| `restartRequired` | 热路径无法同步时的兼容字段；标准热切换成功后为 `false` |
+| `restartRequired` | 原生装配规则切换后为 `true`，提示重启以清除游戏缓存；标准 graft 热切换成功后为 `false` |
 | `manifestState` | `valid`、损坏、缺 Bundle、多逻辑目标或不支持部位等目录状态 |
 | `runtimeState` | `active`、`disabled`、冲突或无效状态 |
 | `target.kind` | `costume` 或 `hair` |
@@ -103,6 +103,9 @@ GmrResult setModEnabled(const char* modIdUtf8, uint8_t enabled);
 
 整对象替换和附加式规则不保证即时逆转。此类规则的配置状态仍会写回，但已实例化对象可能
 需要重新加载资源或场景。
+
+`mode: "native"` 更新后续 Unity 资源请求的规则，已有 Octo 缓存与角色实例继续使用原装配结果。
+切换成功后快照的 `restartRequired` 提示玩家重启。此模式沿用 API v1 的结构与结果码。
 
 ## 5. 结果码
 
