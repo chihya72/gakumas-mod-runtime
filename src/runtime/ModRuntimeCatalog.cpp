@@ -1,6 +1,7 @@
 #include "ModRuntimeCatalog.hpp"
 
 #include "ModLog.hpp"
+#include "ModManifestMode.hpp"
 #include "ModPaths.hpp"
 #include "ModRuntime.hpp"
 
@@ -45,6 +46,7 @@ namespace GakumasMod::Runtime::Catalog {
             bool registeredThisSession{false};
             bool appliedThisSession{false};
             bool restartRequired{false};
+            bool hasNativeReplacement{false};
             bool autoDisabledByConflict{false};
             bool enableBlockedByConflict{false};
         };
@@ -161,7 +163,8 @@ namespace GakumasMod::Runtime::Catalog {
                 record.priority = manifest["priority"].get<int>();
             }
 
-            if (!manifest.contains("replacements") || !manifest["replacements"].is_array()
+            const auto protocol = Detail::ManifestProtocol(manifest);
+            if (!protocol || !manifest.contains("replacements") || !manifest["replacements"].is_array()
                 || manifest["replacements"].empty()) {
                 SetInvalid(record, "invalid_manifest");
                 return record;
@@ -186,6 +189,15 @@ namespace GakumasMod::Runtime::Catalog {
                     invalidReplacement = true;
                     continue;
                 }
+
+                const auto mode = Detail::ReadReplacementMode(item, protocol);
+                const auto asset = GetString(item, {"asset", "to", "name"}).value_or(*source);
+                if (mode == Detail::ReplacementMode::Invalid
+                    || (mode == Detail::ReplacementMode::Native && !Detail::IsNativePrefabRule(item, *source, asset))) {
+                    invalidReplacement = true;
+                    continue;
+                }
+                record.hasNativeReplacement |= mode == Detail::ReplacementMode::Native;
 
                 const auto part = ToLowerAscii(Trim(*partValue));
                 if (part != "body" && part != "hair") {
@@ -294,7 +306,6 @@ namespace GakumasMod::Runtime::Catalog {
 
         void RecomputeRuntimeStates(std::vector<ModRecord>& records) {
             for (auto& record : records) {
-                record.restartRequired = false;
                 if (record.manifestState != "valid") {
                     ClearConflictState(record);
                     record.registeredThisSession = false;
@@ -387,7 +398,6 @@ namespace GakumasMod::Runtime::Catalog {
 
             record.manifestStamp = GetManifestStamp(record.manifestPath);
             record.configuredEnabled = enabled;
-            record.restartRequired = false;
             return GMR_OK;
         }
 
@@ -590,6 +600,8 @@ namespace GakumasMod::Runtime::Catalog {
             }
             return persistResult;
         }
+
+        match->restartRequired = match->hasNativeReplacement;
 
         for (auto& record : g_records) {
             if (UsesSameTarget(record, *match)) ClearConflictState(record);

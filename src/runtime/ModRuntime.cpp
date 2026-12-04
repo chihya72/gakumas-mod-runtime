@@ -3,6 +3,7 @@
 
 #include "ModIl2cppUtils.hpp"
 #include "ModLog.hpp"
+#include "ModManifestMode.hpp"
 #include "ModPaths.hpp"
 #include "ReapplyState.hpp"
 #include "RuntimeBootstrap.hpp"
@@ -163,6 +164,7 @@ namespace GakumasMod::Runtime {
             std::string skeletonAssetName;
             std::string bundlePath;
             std::string typeName;
+            Detail::ReplacementMode mode{Detail::ReplacementMode::Graft};
             bool replaceWholeObject{};
             bool attachToOriginal{};
             std::string rendererName;
@@ -419,11 +421,9 @@ namespace GakumasMod::Runtime {
             UnityResolve::UnityType::Quaternion rotation{};
         };
 
-        using AssetBundleLoadAssetFn = void* (*)(void*, Il2cppString*, void*);
-        using AssetBundleLoadAssetAsyncFn = void* (*)(void*, Il2cppString*, void*);
-        using AssetBundleRequestGetResultFn = void* (*)(void*);
-        using AssetBundleRequestGetAssetFn = void* (*)(void*);
-        using CampusActorAnimationRigRegisterBonesFn = void (*)(void*, void*);
+        using AssetBundleLoadAssetFn = void* (*)(void*, Il2cppString*, void*, void*);
+        using AssetBundleRequestGetResultFn = void* (*)(void*, void*);
+        using CampusActorAnimationRigRegisterBonesFn = void (*)(void*, void*, void*);
         using CampusActorControllerLateUpdateFn = void (*)(void*, void*);
         // These are managed IL2CPP methods, not native icalls. Unity 6 method
         // pointers include the trailing MethodInfo* argument.
@@ -433,9 +433,9 @@ namespace GakumasMod::Runtime {
         using MaterialSetTextureStringFn = void (*)(void*, Il2cppString*, void*, void*);
 
         AssetBundleLoadAssetFn AssetBundle_LoadAsset_Orig{};
-        AssetBundleLoadAssetAsyncFn AssetBundle_LoadAssetAsync_Orig{};
+        AssetBundleLoadAssetFn AssetBundle_LoadAssetAsync_Orig{};
         AssetBundleRequestGetResultFn AssetBundleRequest_GetResult_Orig{};
-        AssetBundleRequestGetAssetFn AssetBundleRequest_get_asset_Orig{};
+        AssetBundleRequestGetResultFn AssetBundleRequest_get_asset_Orig{};
         CampusActorAnimationRigRegisterBonesFn CampusActorAnimationRig_RegisterBones_Orig{};
         CampusActorControllerLateUpdateFn CampusActorController_LateUpdate_Orig{};
         using CampusActorControllerBuildModelFn = void (*)(void*, void*, void*);
@@ -463,6 +463,7 @@ namespace GakumasMod::Runtime {
         std::vector<LocalModAssetReplacementPtr> g_registeredReplacements{};
         std::unordered_map<std::string, LocalModAssetReplacementPtr> g_replacementMap{};
         std::unordered_map<std::string, Il2CppGCHandle> g_loadedAssetHandleMap{};
+        thread_local bool t_loadingLocalModAsset{};
         std::unordered_set<void*> g_transformedMeshSet{};
         // Names (GameObject names) of mod-created ActorSwingDynamicBone. Matched by name
         // (not pointer) because the graft runs on the loaded prefab; the game then
@@ -1498,7 +1499,7 @@ namespace GakumasMod::Runtime {
             }
         }
 
-        void CampusActorAnimationRig_RegisterBones_Hook(void* self, void* initializeData) {
+        void CampusActorAnimationRig_RegisterBones_Hook(void* self, void* initializeData, void* methodInfo) {
             {
                 // A part prefab was just instantiated onto a live actor, so every cached
                 // "this actor has no bridge" may now be wrong.  Taken first: the calls
@@ -1552,7 +1553,7 @@ namespace GakumasMod::Runtime {
                 Log::InfoFmt("[ModAsset] Native ActorSwing chain registered before CampusActorAnimationRig.RegisterBones: added=%zu",
                     chainsAdded);
             }
-            CampusActorAnimationRig_RegisterBones_Orig(self, initializeData);
+            CampusActorAnimationRig_RegisterBones_Orig(self, initializeData, methodInfo);
             // 未改装的角色不打这些 —— 逐层遍历原版全部链，一个角色几十上百行，
             // 白白撑大日志还占加载期开销。
             if (hasModBones) {
@@ -1687,6 +1688,17 @@ namespace GakumasMod::Runtime {
             return nullptr;
         }
 
+        void* InvokeLocalAssetLoad(const UnityResolve::Method* method, void* instance, void** args) {
+            struct LocalAssetLoadGuard {
+                bool previous = std::exchange(t_loadingLocalModAsset, true);
+                ~LocalAssetLoadGuard() { t_loadingLocalModAsset = previous; }
+            } guard;
+            void* exception{};
+            const auto asset = UnityResolve::Invoke<void*>("il2cpp_runtime_invoke",
+                method->address, instance, args, &exception);
+            return exception ? nullptr : asset;
+        }
+
         void* LoadAssetBundleFromFile(const std::string& path) {
             const auto absolutePath = std::filesystem::absolute(path).lexically_normal();
             const auto normalizedPath = absolutePath.string();
@@ -1697,26 +1709,25 @@ namespace GakumasMod::Runtime {
                 "UnityEngine.AssetBundleModule.dll",
                 "UnityEngine",
                 "AssetBundle",
-                "LoadFromFileAsync");
-            static auto AssetBundleCreateRequest_get_assetBundle = Il2cppUtils::GetMethod(
-                "UnityEngine.AssetBundleModule.dll",
-                "UnityEngine",
-                "AssetBundleCreateRequest",
-                "get_assetBundle");
+                "LoadFromFileAsync", { "System.String" });
+            static auto AssetBundleCreateRequest_get_assetBundle = Il2cppUtils::FindMethodExact(
+                Il2cppUtils::GetClass("UnityEngine.AssetBundleModule.dll", "UnityEngine", "AssetBundleCreateRequest"),
+                "get_assetBundle", {});
             if (!LoadFromFileAsync || !AssetBundleCreateRequest_get_assetBundle) {
                 Log::ErrorFmt("[ModAsset] Cannot resolve font-style AssetBundle loader methods: %s",
                     normalizedPath.c_str());
                 return nullptr;
             }
 
-            const auto request = LoadFromFileAsync->Invoke<void*>(bundlePath);
+            void* args[]{bundlePath};
+            const auto request = InvokeLocalAssetLoad(LoadFromFileAsync, nullptr, args);
             if (!request) {
                 Log::ErrorFmt("[ModAsset] AssetBundle.LoadFromFileAsync returned null: %s",
                     normalizedPath.c_str());
                 return nullptr;
             }
 
-            const auto bundle = AssetBundleCreateRequest_get_assetBundle->Invoke<void*>(request);
+            const auto bundle = InvokeLocalAssetLoad(AssetBundleCreateRequest_get_assetBundle, request, nullptr);
             if (!bundle) {
                 Log::ErrorFmt("[ModAsset] AssetBundleCreateRequest.get_assetBundle returned null: %s",
                     normalizedPath.c_str());
@@ -1788,17 +1799,11 @@ namespace GakumasMod::Runtime {
                 return;
             }
 
-            // sidecar 的 runtimeProtocol 一直是硬校验，mod.json 的却从来没查过 —— 导出器写它、
-            // 验证器把不等于 1 判成 error，只有运行时照单全收。写了就必须对得上；没写的是
-            // 协议号之前的老包，放行（真正的骨架契约还有 sidecar 那道硬闸）。
-            if (manifest.contains("runtimeProtocol")) {
-                constexpr int kManifestRuntimeProtocol = 1;
-                const auto& value = manifest["runtimeProtocol"];
-                if (!value.is_number_integer() || value.get<int>() != kManifestRuntimeProtocol) {
-                    Log::ErrorFmt("[ModAsset] Manifest runtimeProtocol mismatch, mod skipped: %s expected=%d",
-                        manifestPath.string().c_str(), kManifestRuntimeProtocol);
-                    return;
-                }
+            const auto protocol = Detail::ManifestProtocol(manifest);
+            if (!protocol) {
+                Log::ErrorFmt("[ModAsset] Manifest runtimeProtocol mismatch, mod skipped: %s expected=1/2",
+                    manifestPath.string().c_str());
+                return;
             }
 
             const auto manifestDir = manifestPath.parent_path();
@@ -1825,6 +1830,13 @@ namespace GakumasMod::Runtime {
                 }
 
                 const auto assetName = GetFirstJsonString(item, { "asset", "to", "name" }).value_or(*sourceName);
+                const auto mode = Detail::ReadReplacementMode(item, protocol);
+                if (mode == Detail::ReplacementMode::Invalid
+                    || (mode == Detail::ReplacementMode::Native && !Detail::IsNativePrefabRule(item, *sourceName, assetName))) {
+                    Log::ErrorFmt("[ModAsset] Invalid replacement mode or native prefab rule: source=%s manifest=%s",
+                        sourceName->c_str(), manifestPath.string().c_str());
+                    continue;
+                }
                 const auto skeletonAssetName = GetFirstJsonString(item, { "skeleton", "skeletonAsset" }).value_or("");
                 const auto typeName = GetJsonString(item, "type").value_or("GameObject");
                 const auto replaceWholeObject = item.contains("replaceWholeObject")
@@ -2017,6 +2029,7 @@ namespace GakumasMod::Runtime {
                     skeletonAssetName,
                     bundlePath.string(),
                     typeName,
+                    mode,
                     replaceWholeObject,
                     attachToOriginal,
                     rendererName,
@@ -2033,7 +2046,7 @@ namespace GakumasMod::Runtime {
                 });
                 g_registeredReplacements.emplace_back(replacement);
                 ++loadedCount;
-                Log::InfoFmt("[ModAsset] Registered replacement candidate: %s -> %s (%s) modId=%s mod=%s enabled=%d part=%s priority=%d wholeObject=%d skeleton=%s rendererRules=%zu materialCopies=%zu textures=%zu colors=%zu floats=%zu",
+                Log::InfoFmt("[ModAsset] Registered replacement candidate: %s -> %s (%s) modId=%s mod=%s enabled=%d part=%s priority=%d mode=%s wholeObject=%d skeleton=%s rendererRules=%zu materialCopies=%zu textures=%zu colors=%zu floats=%zu",
                     sourceName->c_str(),
                     assetName.c_str(),
                     bundlePath.string().c_str(),
@@ -2042,6 +2055,7 @@ namespace GakumasMod::Runtime {
                     replacement->sessionEnabled ? 1 : 0,
                     replacement->part.c_str(),
                     replacement->priority,
+                    mode == Detail::ReplacementMode::Native ? "native" : "graft",
                     replacement->replaceWholeObject ? 1 : 0,
                     replacement->skeletonAssetName.c_str(),
                     replacement->rendererRules.size(),
@@ -2177,7 +2191,8 @@ namespace GakumasMod::Runtime {
         void* LoadLocalModAssetFromBundle(const Il2CppGCHandle bundleHandle,
             const std::string& bundlePath,
             const std::string& assetName,
-            const std::string& typeName) {
+            const std::string& typeName,
+            void* requestType = nullptr) {
             const auto cacheKey = NormalizeAssetName(bundlePath + "|" + assetName + "|" + typeName);
             {
                 std::lock_guard bundleLock(g_bundleMutex);
@@ -2197,7 +2212,7 @@ namespace GakumasMod::Runtime {
                 return nullptr;
             }
 
-            const auto reflectionType = GetLocalModReflectionType(typeName);
+            const auto reflectionType = requestType ? requestType : GetLocalModReflectionType(typeName);
             if (!reflectionType) {
                 Log::ErrorFmt("[ModAsset] Cannot resolve mod asset type: %s", typeName.c_str());
                 return nullptr;
@@ -2214,10 +2229,10 @@ namespace GakumasMod::Runtime {
                 return nullptr;
             }
 
-            auto modAsset = AssetBundle_LoadAsset->Invoke<void*>(
-                assetBundle,
-                Il2cppString::New(assetName),
-                reflectionType);
+            auto loadName = Il2cppString::New(assetName);
+            if (!loadName) return nullptr;
+            void* args[]{loadName, reflectionType};
+            const auto modAsset = InvokeLocalAssetLoad(AssetBundle_LoadAsset, assetBundle, args);
             if (!modAsset) {
                 Log::ErrorFmt("[ModAsset] Failed to load mod asset: %s type=%s bundle=%s",
                     assetName.c_str(),
@@ -6498,6 +6513,7 @@ namespace GakumasMod::Runtime {
             LocalModAssetReplacement& replacement,
             const bool refreshAnimationRigs = true,
             void* observedRenderer = nullptr) {
+            if (replacement.mode == Detail::ReplacementMode::Native) return 0;
             if (replacement.replaceWholeObject || replacement.attachToOriginal) {
                 Log::WarnFmt(
                     "[ModAsset] Hot reapply unsupported for whole-object/attach rule: mod=%s source=%s",
@@ -6984,7 +7000,7 @@ namespace GakumasMod::Runtime {
             RememberSourceRendererIdentities(originalResult, sourceName);
 
             const auto replacement = FindLocalModAssetReplacement(sourceName);
-            if (!replacement) return originalResult;
+            if (!replacement || replacement->mode == Detail::ReplacementMode::Native) return originalResult;
 
             Log::InfoFmt("[ModAsset] Replacement hit: %s -> %s mod=%s part=%s priority=%d",
                 sourceName.c_str(),
@@ -7079,20 +7095,80 @@ namespace GakumasMod::Runtime {
             return modAsset;
         }
 
-        void* AssetBundle_LoadAsset_Hook(void* self, Il2cppString* name, void* type) {
-            auto result = AssetBundle_LoadAsset_Orig(self, name, type);
-            if (name) {
-                const auto assetName = name->ToString();
-                LogAssetTrace("AssetBundle.LoadAsset_Internal", assetName, result, type);
-                result = ReplaceLocalModAssetIfNeeded(result, assetName);
+        struct NativePrefab {
+            void* bundle{};
+            void* asset{};
+        };
+
+        NativePrefab ResolveNativePrefab(const LocalModAssetReplacement& replacement, void* requestType) {
+            if (!requestType) return {};
+
+            static const auto gameObject = GetLocalModUnityClass("GameObject");
+            if (!gameObject || UnityResolve::Invoke<void*>("il2cpp_class_from_system_type", requestType)
+                    != gameObject->address) return {};
+
+            const auto handle = LoadLocalModAssetBundle(replacement.bundlePath);
+            if (!handle) return {};
+            const auto bundle = UnityResolve::Invoke<void*>("il2cpp_gchandle_get_target", handle);
+            if (!bundle || !IsNativeObjectAlive(bundle)) return {};
+
+            // Resolve once with the game's requested type before redirecting an async request.
+            // This keeps the vanilla request available if the bundle or prefab is unusable.
+            const auto asset = LoadLocalModAssetFromBundle(handle, replacement.bundlePath,
+                replacement.assetName, "GameObject", requestType);
+            if (!asset) return {};
+
+            static const auto getName = Il2cppUtils::FindMethodExact(
+                Il2cppUtils::GetClass("UnityEngine.CoreModule.dll", "UnityEngine", "Object"), "get_name", {});
+            const auto rootName = getName
+                ? static_cast<Il2cppString*>(InvokeLocalAssetLoad(getName, asset, nullptr))
+                : nullptr;
+            // DMM 2026-11-08 dump, VLDefaultActorController.BuildModel uses the root name to identify the part.
+            if (!rootName || rootName->ToString() != replacement.sourceName) {
+                Log::WarnFmt("[ModAsset] Native prefab root must be named %s: asset=%s bundle=%s",
+                    replacement.sourceName.c_str(), replacement.assetName.c_str(), replacement.bundlePath.c_str());
+                return {};
             }
-            return result;
+            return {bundle, asset};
         }
 
-        void* AssetBundle_LoadAssetAsync_Hook(void* self, Il2cppString* name, void* type) {
-            auto result = AssetBundle_LoadAssetAsync_Orig(self, name, type);
-            if (result && name) {
+        void* AssetBundle_LoadAsset_Hook(void* self, Il2cppString* name, void* type, void* methodInfo) {
+            if (name && !t_loadingLocalModAsset) {
                 const auto assetName = name->ToString();
+                if (const auto replacement = FindLocalModAssetReplacement(assetName);
+                    replacement && replacement->mode == Detail::ReplacementMode::Native) {
+                    if (const auto native = ResolveNativePrefab(*replacement, type); native.asset) {
+                        Log::InfoFmt("[ModAsset] Native sync prefab load: %s", assetName.c_str());
+                        return native.asset;
+                    }
+                }
+                const auto result = AssetBundle_LoadAsset_Orig(self, name, type, methodInfo);
+                LogAssetTrace("AssetBundle.LoadAsset_Internal", assetName, result, type);
+                return ReplaceLocalModAssetIfNeeded(result, assetName);
+            }
+            return AssetBundle_LoadAsset_Orig(self, name, type, methodInfo);
+        }
+
+        void* AssetBundle_LoadAssetAsync_Hook(void* self, Il2cppString* name, void* type, void* methodInfo) {
+            if (t_loadingLocalModAsset) return AssetBundle_LoadAssetAsync_Orig(self, name, type, methodInfo);
+            const auto assetName = name ? name->ToString() : std::string{};
+            if (const auto replacement = FindLocalModAssetReplacement(assetName);
+                replacement && replacement->mode == Detail::ReplacementMode::Native) {
+                if (const auto native = ResolveNativePrefab(*replacement, type); native.bundle) {
+                    // DMM 2026-11-08 dump, Octo.AssetBundleOperator.LoadAssetAsync<T>(string)
+                    // calls the typed managed Unity wrapper. Return its real request to Octo.
+                    if (const auto request = AssetBundle_LoadAssetAsync_Orig(native.bundle, name, type, methodInfo)) {
+                        {
+                            std::lock_guard lock(g_historyMutex);
+                            g_loadHistory.erase(request);
+                        }
+                        Log::InfoFmt("[ModAsset] Native async prefab load: %s", assetName.c_str());
+                        return request;
+                    }
+                }
+            }
+            auto result = AssetBundle_LoadAssetAsync_Orig(self, name, type, methodInfo);
+            if (result && name) {
                 LogAssetTrace("AssetBundle.LoadAssetAsync_Internal", assetName, result, type);
                 std::lock_guard lock(g_historyMutex);
                 // 必须覆盖：request 指针会被复用，而 emplace 遇到已存在的 key 是**不写**的
@@ -7113,8 +7189,8 @@ namespace GakumasMod::Runtime {
             return {};
         }
 
-        void* AssetBundleRequest_GetResult_Hook(void* self) {
-            auto result = AssetBundleRequest_GetResult_Orig(self);
+        void* AssetBundleRequest_GetResult_Hook(void* self, void* methodInfo) {
+            auto result = AssetBundleRequest_GetResult_Orig(self, methodInfo);
             const auto name = TakeRequestName(self);
             if (!name.empty()) {
                 LogAssetTrace("AssetBundleRequest.GetResult", name, result);
@@ -7123,9 +7199,9 @@ namespace GakumasMod::Runtime {
             return result;
         }
 
-        void* AssetBundleRequest_get_asset_Hook(void* self) {
+        void* AssetBundleRequest_get_asset_Hook(void* self, void* methodInfo) {
             const auto name = TakeRequestName(self);
-            auto result = AssetBundleRequest_get_asset_Orig(self);
+            auto result = AssetBundleRequest_get_asset_Orig(self, methodInfo);
             if (!name.empty()) {
                 LogAssetTrace("AssetBundleRequest.get_asset", name, result);
                 result = ReplaceLocalModAssetIfNeeded(result, name);
@@ -7693,35 +7769,21 @@ namespace GakumasMod::Runtime {
         }
 
         void* ResolveAssetBundleLoadAssetHookAddress() {
-            if (const auto addr = Il2cppUtils::il2cpp_resolve_icall(
-                "UnityEngine.AssetBundle::LoadAsset_Internal(System.String,System.Type)")) {
-                return addr;
-            }
+            // DMM 2026-11-08 dump, AssetBundle.LoadAsset(string, Type) and LoadAssetAsync(string, Type).
+            // IL2CPP wraps the injected calls here with managed strings and a trailing MethodInfo*.
             return Il2cppUtils::GetMethodPointer("UnityEngine.AssetBundleModule.dll", "UnityEngine", "AssetBundle",
                 "LoadAsset_Internal", { "System.String", "System.Type" });
         }
 
         void* ResolveAssetBundleLoadAssetAsyncHookAddress() {
-            if (const auto addr = Il2cppUtils::il2cpp_resolve_icall(
-                "UnityEngine.AssetBundle::LoadAssetAsync_Internal(System.String,System.Type)")) {
-                return addr;
-            }
             return Il2cppUtils::GetMethodPointer("UnityEngine.AssetBundleModule.dll", "UnityEngine", "AssetBundle",
                 "LoadAssetAsync_Internal", { "System.String", "System.Type" });
         }
 
-        void* ResolveAssetBundleRequestResultHookAddress() {
-            if (const auto addr = Il2cppUtils::il2cpp_resolve_icall("UnityEngine.AssetBundleRequest::GetResult()")) {
-                return addr;
-            }
-            return Il2cppUtils::GetMethodPointer("UnityEngine.AssetBundleModule.dll", "UnityEngine", "AssetBundleRequest", "GetResult");
-        }
-
-        void* ResolveAssetBundleRequestAssetHookAddress() {
-            if (const auto addr = Il2cppUtils::il2cpp_resolve_icall("UnityEngine.AssetBundleRequest::get_asset()")) {
-                return addr;
-            }
-            return Il2cppUtils::GetMethodPointer("UnityEngine.AssetBundleModule.dll", "UnityEngine", "AssetBundleRequest", "get_asset");
+        void* ResolveAssetBundleRequestHookAddress(const char* name) {
+            const auto klass = Il2cppUtils::GetClass("UnityEngine.AssetBundleModule.dll", "UnityEngine", "AssetBundleRequest");
+            const auto method = Il2cppUtils::FindMethodExact(klass, name, {});
+            return method ? method->function : nullptr;
         }
 
         std::atomic_bool g_bridgeTickObserved{};
@@ -7830,11 +7892,9 @@ namespace GakumasMod::Runtime {
         }
 
         void* ResolveCampusActorAnimationRigRegisterBonesHookAddress() {
-            const auto rigClass = FindClassByName("CampusActorAnimationRig");
-            const auto method = rigClass
-                ? FindMethodByNameAndArgCount(rigClass, "RegisterBones", 1)
-                : nullptr;
-            return method ? method->function : nullptr;
+            // DMM 2026-11-08 dump, ActorAnimation.CampusActorAnimationRig.RegisterBones.
+            return Il2cppUtils::GetMethodPointer("campus-submodule.Runtime.dll", "ActorAnimation",
+                "CampusActorAnimationRig", "RegisterBones", {"ActorAnimation.CampusActorAnimationInitializeData"});
         }
 
         // Two managed methods can resolve to one native function, and MinHook
@@ -8939,11 +8999,11 @@ namespace GakumasMod::Runtime {
                 reinterpret_cast<void*>(AssetBundle_LoadAssetAsync_Hook),
                 &AssetBundle_LoadAssetAsync_Orig);
             ok &= InstallHook("AssetBundleRequest.GetResult",
-                ResolveAssetBundleRequestResultHookAddress(),
+                ResolveAssetBundleRequestHookAddress("GetResult"),
                 reinterpret_cast<void*>(AssetBundleRequest_GetResult_Hook),
                 &AssetBundleRequest_GetResult_Orig);
             ok &= InstallHook("AssetBundleRequest.get_asset",
-                ResolveAssetBundleRequestAssetHookAddress(),
+                ResolveAssetBundleRequestHookAddress("get_asset"),
                 reinterpret_cast<void*>(AssetBundleRequest_get_asset_Hook),
                 &AssetBundleRequest_get_asset_Orig);
             if (const auto target = ResolveCampusActorAnimationRigRegisterBonesHookAddress()) {
@@ -9152,7 +9212,7 @@ namespace GakumasMod::Runtime {
         if (stateChanged && requestedEnabled) {
             std::unordered_set<std::string> reappliedSources;
             for (const auto& replacement : matchingReplacements) {
-                if (!replacement) continue;
+                if (!replacement || replacement->mode == Detail::ReplacementMode::Native) continue;
                 const auto sourceKey = NormalizeAssetName(replacement->sourceName);
                 if (!reappliedSources.emplace(sourceKey).second) continue;
                 const auto applied = ReapplyLiveModInstances(*replacement);
@@ -9172,6 +9232,11 @@ namespace GakumasMod::Runtime {
         else if (stateChanged) {
             ClearPendingLiveReappliesForMod(modIdUtf8);
             affectedInstances = RestoreLiveModInstances(modIdUtf8);
+        }
+
+        if (stateChanged && std::any_of(matchingReplacements.begin(), matchingReplacements.end(),
+                [](const auto& replacement) { return replacement->mode == Detail::ReplacementMode::Native; })) {
+            Log::InfoFmt("[ModAsset] Native prefab toggle affects new requests; restart to reload cached actor parts: %s", modIdUtf8);
         }
 
         Log::InfoFmt(

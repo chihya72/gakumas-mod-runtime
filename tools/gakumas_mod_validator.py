@@ -96,6 +96,10 @@ class Validator:
         elif not isinstance(self.manifest["schemaVersion"], int):
             self.add("FAIL", "Manifest", "schemaVersion must be an integer")
 
+        protocol = self.manifest.get("runtimeProtocol", 1)
+        if type(protocol) is not int or protocol not in (1, 2):
+            self.add("FAIL", "Manifest", "runtimeProtocol must be 1 or 2")
+
         if self.manifest.get("enabled") is not None and not isinstance(self.manifest["enabled"], bool):
             self.add("FAIL", "Manifest", "enabled must be a boolean")
 
@@ -118,6 +122,10 @@ class Validator:
             source = first_string(replacement, "from", "source", "target")
             bundle = first_string(replacement, "bundle", "assetBundle", "assetbundle")
             asset = first_string(replacement, "asset", "to", "name")
+            mode = replacement.get("mode", "graft")
+            if mode not in ("graft", "native"):
+                self.add("FAIL", area, "mode must be graft or native")
+                continue
             if not source:
                 self.add("FAIL", area, "Missing from/source/target")
             else:
@@ -136,7 +144,7 @@ class Validator:
                     self.add("FAIL", area, f"Bundle file not found: {bundle}")
             if asset:
                 self.add("PASS", area, f"Asset path declared: {asset}")
-            else:
+            elif mode != "native":
                 self.add("WARN", area, "Asset path missing; plugin will fallback to source name")
 
             part = string_value(replacement, "part")
@@ -154,6 +162,10 @@ class Validator:
             if replacement.get("priority") is not None and not isinstance(replacement["priority"], int):
                 self.add("FAIL", area, "priority must be an integer")
 
+            if mode == "native":
+                self.validate_native_replacement(area, replacement, source, part)
+                continue
+
             renderer_name = string_value(replacement, "rendererName")
             if renderer_name:
                 self.validate_renderer_name(area, renderer_name)
@@ -162,6 +174,23 @@ class Validator:
             self.validate_manifest_v2_renderers(area, replacement)
             if part in {"face", "hair", "body"}:
                 self.validate_part_renderer_convention(area, part, replacement)
+
+    def validate_native_replacement(
+        self, area: str, replacement: dict[str, Any], source: str | None, part: str | None
+    ) -> None:
+        if self.manifest.get("runtimeProtocol") != 2:
+            self.add("FAIL", area, "Native mode requires runtimeProtocol 2")
+        if (not source or not source.startswith("mdl_chr_") or any(c in source for c in "/\\.")
+                or part not in ("body", "hair", "face") or not source.endswith(f"_{part}")):
+            self.add("FAIL", area, "Native source must be the short mdl_chr_ name ending in the declared part")
+        asset = next((replacement[key] for key in ("asset", "to", "name")
+                      if isinstance(replacement.get(key), str)), source)
+        if asset != source:
+            self.add("FAIL", area, "Native asset address must match source")
+        if replacement.get("type", "GameObject") not in ("GameObject", "UnityEngine.GameObject"):
+            self.add("FAIL", area, "Native type must be GameObject")
+        if "replaceWholeObject" in replacement or "attachToOriginal" in replacement:
+            self.add("FAIL", area, "Native mode cannot be combined with replaceWholeObject or attachToOriginal")
 
     def validate_renderer_name(self, area: str, renderer_name: str) -> None:
         if not self.profile:

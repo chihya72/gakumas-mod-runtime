@@ -116,6 +116,7 @@ int main() {
     const auto bodyDir = mods / "body-enabled";
     const auto conflictDir = mods / "body-conflict";
     const auto hairDir = mods / "hair-disabled";
+    const auto nativeDir = mods / "native-hair";
     const auto multiDir = mods / "multi-target";
     const auto missingDir = mods / "missing-bundle";
     const auto persistenceFailureADir = mods / "persist-failure-a";
@@ -165,6 +166,19 @@ int main() {
         {"source": "mdl_chr_ttmr-cstm-0112_body", "part": "body", "bundle": "b.bundle"}
       ]
     })json";
+    const auto nativeManifest = R"json({
+      "schemaVersion": 2,
+      "runtimeProtocol": 2,
+      "id": "native-hair",
+      "name": "Native Hair",
+      "enabled": false,
+      "replacements": [{
+        "source": "mdl_chr_hume-base-0000_hair",
+        "part": "hair",
+        "bundle": "hair.bundle",
+        "mode": "native"
+      }]
+    })json";
     const auto missingManifest = R"json({
       "schemaVersion": 2,
       "id": "missing-bundle",
@@ -204,6 +218,8 @@ int main() {
     WriteText(conflictDir / "body.bundle", "fixture");
     WriteText(hairDir / "mod.json", hairManifest);
     WriteText(hairDir / "hair.bundle", "fixture");
+    WriteText(nativeDir / "mod.json", nativeManifest);
+    WriteText(nativeDir / "hair.bundle", "fixture");
     WriteText(multiDir / "mod.json", multiManifest);
     WriteText(multiDir / "a.bundle", "fixture");
     WriteText(multiDir / "b.bundle", "fixture");
@@ -222,7 +238,7 @@ int main() {
     GakumasMod::Runtime::Catalog::SetReady(true);
 
     const auto initial = ReadSnapshot();
-    assert(initial.at("mods").size() == 7);
+    assert(initial.at("mods").size() == 8);
     assert(FindMod(initial, "body-enabled").at("configuredEnabled") == false);
     assert(FindMod(initial, "body-enabled").at("runtimeState") == "conflict_auto_disabled");
     assert(FindMod(initial, "body-enabled").at("conflict").at("withModId") == "body-conflict");
@@ -231,6 +247,8 @@ int main() {
     assert(FindMod(initial, "body-conflict").at("conflict").at("withModId") == "body-enabled");
     assert(FindMod(initial, "hair-disabled").at("configuredEnabled") == false);
     assert(FindMod(initial, "hair-disabled").at("runtimeState") == "disabled");
+    assert(FindMod(initial, "native-hair").at("restartRequired") == false);
+    assert(FindMod(initial, "native-hair").at("runtimeState") == "disabled");
     assert(FindMod(initial, "multi-target").at("manifestState") == "multiple_targets");
     assert(FindMod(initial, "missing-bundle").at("manifestState") == "missing_bundle");
     assert(FindMod(initial, "persist-failure-a").at("configuredEnabled") == true);
@@ -246,6 +264,15 @@ int main() {
     assert(FindMod(afterEnable, "hair-disabled").at("registeredThisSession") == true);
     assert(FindMod(afterEnable, "hair-disabled").at("runtimeState") == "active");
     assert(FindMod(afterEnable, "hair-disabled").at("restartRequired") == false);
+
+    assert(GakumasMod::Runtime::Catalog::SetModEnabled("native-hair", 1) == GMR_OK);
+    const auto afterNativeEnable = ReadSnapshot();
+    assert(FindMod(afterNativeEnable, "native-hair").at("registeredThisSession") == true);
+    assert(FindMod(afterNativeEnable, "native-hair").at("restartRequired") == true);
+    assert(GakumasMod::Runtime::Catalog::SetModEnabled("native-hair", 0) == GMR_OK);
+    const auto afterNativeDisable = ReadSnapshot();
+    assert(FindMod(afterNativeDisable, "native-hair").at("registeredThisSession") == false);
+    assert(FindMod(afterNativeDisable, "native-hair").at("restartRequired") == true);
 
     assert(GakumasMod::Runtime::Catalog::SetModEnabled("body-enabled", 1) == GMR_OK);
     const auto afterFirstEnable = ReadSnapshot();

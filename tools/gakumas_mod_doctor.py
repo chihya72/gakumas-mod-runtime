@@ -129,6 +129,9 @@ class AuthorDoctor:
             elif not asset_name_matches_part(asset, part):
                 self.add("WARN", area, f"Asset path does not clearly match part={part}: {asset}")
 
+            if replacement.get("mode") == "native":
+                continue
+
             if not renderer_rules:
                 if string_value(replacement, "rendererName"):
                     self.add("WARN", area, "Using legacy rendererName shorthand; manifest v2 renderers[] is recommended")

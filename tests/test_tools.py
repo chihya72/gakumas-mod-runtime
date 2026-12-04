@@ -14,6 +14,42 @@ from gakumas_mod_doctor import AuthorDoctor
 
 
 class ToolSmokeTest(unittest.TestCase):
+    def test_native_hair_package_uses_its_canonical_address_and_protocol(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            package = Path(temporary)
+            manifest_path = package / "mod.json"
+            (package / "hair.bundle").write_bytes(b"fixture")
+            (package / "README.md").write_text("# Example\n", encoding="utf-8")
+            replacement = {
+                "source": "mdl_chr_example-hair-0001_hair",
+                "bundle": "hair.bundle",
+                "part": "hair",
+                "mode": "native",
+            }
+            manifest = {
+                "schemaVersion": 2,
+                "runtimeProtocol": 2,
+                "id": "example",
+                "name": "Example",
+                "version": "0.1.0",
+                "author": "test",
+                "replacements": [replacement],
+            }
+
+            def report() -> dict:
+                manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+                return AuthorDoctor(package, None).run()
+
+            valid = report()
+            self.assertEqual(valid["summary"]["FAIL"], 0)
+            self.assertNotIn("No deterministic renderer mapping", json.dumps(valid))
+            self.assertNotIn("No texture rules declared", json.dumps(valid))
+            manifest["runtimeProtocol"] = 1
+            self.assertEqual(report()["summary"]["FAIL"], 1)
+            manifest["runtimeProtocol"] = 2
+            replacement["asset"] = "unrelated.prefab"
+            self.assertEqual(report()["summary"]["FAIL"], 1)
+
     def test_valid_body_package_has_no_failures(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
