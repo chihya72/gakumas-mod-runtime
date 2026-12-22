@@ -9686,13 +9686,6 @@ namespace GakumasMod::Runtime {
         }
     }
 
-    void* ManagerPrefab() {
-        const auto path = Paths::Root() / "gmi_manager.bundle";
-        auto bundle = LoadLocalModAssetBundle(path);
-        return bundle ? LoadLocalModAssetFromBundle(bundle, Paths::Utf8(path),
-            "assets/gmimanager.prefab", "GameObject") : nullptr;
-    }
-
     // Diagnostic only.  Five rounds of fixes guessed at what replaces the Mod
     // colours between "hot ON" and "back on the home screen"; none of them ever
     // established what is actually attached to the renderer drawing the body at

@@ -77,9 +77,9 @@ namespace GakumasModManager {
         SetEventFn g_setEventOriginal{};
         EventSystemUpdateFn g_eventSystemUpdateOriginal{};
         PressFn g_pressOriginal{};
-        const void *g_cloneRoot{}, *g_destroy{}, *g_alive{}, *g_find{}, *g_activeSelf{};
-        const void *g_getFont{}, *g_setFont{}, *g_setText{};
-        void* g_tmpType{};
+        const void *g_destroy{}, *g_alive{}, *g_find{};
+        const void *g_setText{}, *g_localize{};
+        void* g_nativeText{};
 
         ObjectGetClassFn g_objectGetClass{};
         ClassGetNameFn g_classGetName{};
@@ -176,15 +176,15 @@ namespace GakumasModManager {
         };
 
         struct ModToggleBinding {
-            void* signal{};
-            void* on{};
-            void* off{};
+            void* button{};
+            void* toggle{};
             void* statusText{};
             std::string modId;
             std::string detailPrefix;
             bool enabled{};
             bool displayedState{};
             bool visualRefreshPending{};
+            bool clicked{};
         };
 
         std::vector<ModToggleBinding> g_toggleBindings;
@@ -375,6 +375,7 @@ namespace GakumasModManager {
         }
 
         void SetCampusText(void* text, const std::string& value, const char* label) {
+            if (text) Call(g_localize,text,{UnityResolve::UnityType::String::New("")},"clear locale");
             if (text) Call(g_setText, text, {UnityResolve::UnityType::String::New(value)}, label);
         }
 
@@ -1190,13 +1191,41 @@ namespace GakumasModManager {
                 return;
             }
 
-            const auto tmp = UnityResolve::Get("Unity.TextMeshPro.dll");
-            const auto text = FindClassAcrossAssemblies("TMP_Text", "TMPro", {tmp});
-            if (!text) { LogError("Mod menu: TMP_Text unavailable."); return; }
-            g_tmpType = ManagedTypeOf(text);
-            g_getFont = FindMethodInClass(text->address, "get_font", 0);
-            g_setFont = FindMethodInClass(text->address, "set_font", 1);
-            g_setText = FindMethodInClass(text->address, "set_text", 1);
+            const auto text=FindClassAcrossAssemblies("CampusText","Campus.Common",{submodule,assembly});
+            const auto footerClass=assembly->Get("OutGameFooterPresenter","Campus.OutGame");
+            const auto nativeCanvas=FindClassAcrossAssemblies("CampusCanvas","Campus.Common",{assembly,submodule});
+            const auto title=FindClassAcrossAssemblies("OverlayTitleView","Campus.Common",{assembly,submodule});
+            const auto toggle=FindClassAcrossAssemblies("SwitchButton","Campus.Common",{assembly,submodule});
+            const auto rebuild=ui ? ui->Get("LayoutRebuilder","UnityEngine.UI") : nullptr;
+            if (!text || !footerClass || !title || !toggle || !nativeCanvas || !rebuild) return;
+            g_nativeText=ManagedTypeOf(text);
+            g_setText=FindMethodInClass(text->address,"set_text",1);
+            g_localize=FindMethodInClass(text->address,"set_LocalizeKey",1);
+            uiApi.layout=FindMethodInClass(rebuild->address,"ForceRebuildLayoutImmediate",1);
+            uiApi.title=ManagedTypeOf(title);
+            uiApi.canvas=ManagedTypeOf(nativeCanvas);
+            uiApi.canvasGroup=ManagedTypeOf(FindClassAcrossAssemblies("CanvasGroup","UnityEngine",
+                {UnityResolve::Get("UnityEngine.UIModule.dll"),core}));
+            uiApi.toggle=ManagedTypeOf(toggle);
+            uiApi.switchSet=FindMethodInClass(toggle->address,"SetIsOn",2);
+            uiApi.switchDisabled=FindMethodInClass(toggle->address,"SetDisabled",1);
+            uiApi.button=ManagedTypeOf(buttonBase);
+            uiApi.transition=ManagedTypeOf(FindClassAcrossAssemblies("GlassButtonTransitionView","Campus.Common",{assembly,submodule}));
+            auto tabType=[&](const char* name) {
+                return ManagedTypeOf(FindClassAcrossAssemblies(name,"Campus.Common.UI",{assembly,submodule}));
+            };
+            uiApi.tab=tabType("CampusSimpleTab");
+            uiApi.group=tabType("CampusSimpleTabButtonGroup");
+            uiApi.tabButton=tabType("CampusSimpleTabButton");
+            uiApi.page=tabType("CampusSimpleTabPage");
+            // OverlayTitleView also has SetTitle(OverlayTitleParam).
+            void* iter=nullptr;
+            while (auto m=g_classGetMethods(title->address,&iter)) {
+                if (std::strcmp(g_methodGetName(m),"SetTitle") || g_methodGetParamCount(m)!=1) continue;
+                auto name=g_typeGetName(g_methodGetParam(m,0));
+                if (name && std::strcmp(name,"System.String")==0) uiApi.setTitle=m;
+                if (name) g_il2cppFree(name);
+            }
             const auto menuButtonIconSetting = assembly
                 ? assembly->Get("MenuButtonIconSetting", "Campus.Common") : nullptr;
             const auto image = ui ? ui->Get("Image", "UnityEngine.UI") : nullptr;
@@ -1312,11 +1341,22 @@ namespace GakumasModManager {
                 g_cloneWithParent = objectClass
                     ? FindMethodInClass(objectClass->address, "Internal_CloneSingleWithParent", 3) : nullptr;
                 if (!objectClass || !transformClass || !gameObjectClass) return;
-                g_cloneRoot = FindMethodInClass(objectClass->address, "Internal_CloneSingle", 1);
+                if (!resources || !rectTransform) return;
+                uiApi.gameClass=gameObjectClass->address;
+                uiApi.gameType=ManagedTypeOf(gameObjectClass);
+                uiApi.rect=ManagedTypeOf(rectTransform);
+                uiApi.load=FindMethodInClass(resources->address,"Load",2);
+                uiApi.add=FindNonGenericMethodInClass(gameObjectClass->address,"AddComponent",1);
+                uiApi.setParent=FindMethodInClass(transformClass->address,"SetParent",2);
+                uiApi.child=FindMethodInClass(transformClass->address,"GetChild",1);
+                uiApi.count=FindMethodInClass(transformClass->address,"get_childCount",0);
+                uiApi.setName=FindMethodInClass(objectClass->address,"set_name",1);
+                uiApi.getPosition=FindMethodInClass(rectTransform->address,"get_anchoredPosition",0);
+                uiApi.getPivot=FindMethodInClass(rectTransform->address,"get_pivot",0);
+                uiApi.getRect=FindMethodInClass(rectTransform->address,"get_rect",0);
                 g_destroy = FindMethodInClass(objectClass->address, "Destroy", 1);
                 g_alive = FindMethodInClass(objectClass->address, "IsNativeObjectAlive", 1);
                 g_find = FindMethodInClass(transformClass->address, "Find", 1);
-                g_activeSelf = FindMethodInClass(gameObjectClass->address, "get_activeSelf", 0);
                 g_getTransform = componentClass
                     ? FindMethodInClass(componentClass->address, "get_transform", 0) : nullptr;
                 g_getGameObject = componentClass
@@ -1339,14 +1379,17 @@ namespace GakumasModManager {
                 g_setActive = gameObjectClass
                     ? FindMethodInClass(gameObjectClass->address, "SetActive", 1) : nullptr;
             }
-            if (!g_commonViewField || !g_subButtonsField || !g_buttonField || !g_tmpType || !eventSystem) {
+            if (!g_commonViewField || !g_subButtonsField || !g_buttonField || !g_nativeText || !eventSystem ||
+                !uiApi.page || !uiApi.group || !uiApi.tabButton || !uiApi.tab || !uiApi.button || !uiApi.rect) {
                 LogError("Mod menu: missing menu or UI components.");
                 return;
             }
             for (auto method : {g_getSubButton, g_setCustomText, g_cloneWithParent, g_getTransform,
                     g_getParent, g_getGameObject, g_setActive, g_getComponentByType, g_getComponentsInChildrenByType,
-                    g_gameObjectGetTransform, g_gameObjectGetActiveInHierarchy, g_activeSelf, g_find, g_cloneRoot,
-                    g_destroy, g_alive, g_getFont, g_setFont, g_setText, g_rectGetSizeDelta,
+                    g_gameObjectGetTransform, g_gameObjectGetActiveInHierarchy, g_find,
+                    g_destroy, g_alive, g_localize, g_setText, g_rectGetSizeDelta,
+                    uiApi.load,uiApi.add,uiApi.setParent,uiApi.child,uiApi.count,uiApi.setName,
+                    uiApi.setTitle,uiApi.getPosition,uiApi.getPivot,uiApi.getRect,uiApi.layout,uiApi.switchSet,uiApi.switchDisabled,
                     g_rectSetSizeDelta, g_rectSetAnchoredPosition}) {
                 if (!CompiledBodyOf(method)) {
                     LogError("Mod menu: required UI method missing or stripped. Entry disabled.");
@@ -1359,6 +1402,9 @@ namespace GakumasModManager {
                 Log("Mod menu: MinHook initialization failed.");
                 return;
             }
+            if (!Install(footerClass->Get<UnityResolve::Method>("SetEvent"),
+                    reinterpret_cast<void*>(&FooterSetEventHook),
+                    reinterpret_cast<void**>(&g_footerOriginal), "OutGameFooterPresenter.SetEvent")) return;
             if (!Install(eventSystem->Get<UnityResolve::Method>("Update"),
                     reinterpret_cast<void*>(&EventSystemUpdateHook),
                     reinterpret_cast<void**>(&g_eventSystemUpdateOriginal), "EventSystem.Update")) return;
@@ -1368,7 +1414,7 @@ namespace GakumasModManager {
             if (Install(g_menuPresenter->Get<UnityResolve::Method>("SetEvent"),
                     reinterpret_cast<void*>(&SetEventHook),
                     reinterpret_cast<void**>(&g_setEventOriginal), "MenuPresenter.SetEvent"))
-                Log("Mod menu: independent RC5 UI installed.");
+                Log("Mod menu: RC5 native controls installed.");
         }
     }
 

@@ -10,13 +10,12 @@ gakumas-mod-runtime
 
     <游戏目录>\xinput1_3.dll
     <游戏目录>\gakumas-mod\config.json
-    <游戏目录>\gakumas-mod\gmi_manager.bundle
     <游戏目录>\gakumas-mod\gmi_shaders.bundle
 
 项目与第三方许可说明位于压缩包根目录的 `LICENSE`、`third-party-notices.md` 和
 `licenses\`。这些文件不影响运行，重新分发本包时必须一并保留。
 
-升级时同时更新 xinput1_3.dll 和上面两个 bundle。gakumas-mod\config.json 若已存在
+升级时同时更新 xinput1_3.dll 和 gmi_shaders.bundle。gakumas-mod\config.json 若已存在
 请勿覆盖，那是你自己的设置。
 
 Mod 放在：
@@ -30,8 +29,8 @@ Mod 放在：
 日志中 Applied native base 表示已应用，BodyRamp 的 cache=hit 表示复用。
 出现 Missing or empty native base 时，请检查是否漏装或重命名了第二个 bundle。
 
-启动游戏后从主页菜单进入「MOD 管理」，在服装或发型页切换开关，点右上角「返回」关闭。
-无需先打开系统设置。若页面无法打开，请检查 gmi_manager.bundle 和 gakumas-mod\mod-manager.log。
+启动游戏后从主页菜单进入「MOD 管理」，在服装或发型页切换开关，点底部返回按钮关闭。
+无需先打开系统设置。若页面无法打开，请检查 gakumas-mod\mod-manager.log。
 
 config.json
 -----------
