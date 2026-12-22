@@ -1,167 +1,23 @@
-# Gakumas In-Game Mod Manager
+# Gakumas 游戏内 MOD 管理器 · RC5
 
-学园偶像大师 DMM Windows 版 AssetBundle Mod Runtime 内置的游戏内管理器。
+管理器和 Runtime 编译在同一个 `xinput1_3.dll` 内。RC5 使用自己生成的 Unity UGUI 预制体，不需要打开设置页。保留 RC4 的 MOD 格式、冲突处理和运行时热更新语义。
 
-管理器是本仓库 `xinput1_3.dll` 的一部分，由 Runtime 在自己的初始化线程末尾调用
-`GkmmInitialize()` 启动，通过 Runtime API v1 读取 Mod 目录和写入启用状态。它不使用
-汉化插件注入，不替换 `version.dll`，也不承担 Mesh、材质或 AssetBundle 替换工作。
+## 安装与使用
 
-旧的独立管理器入口、跨模块轮询和双 DLL 部署已经删除，Release 不再生成或加载第二个管理器
-DLL。`GmrGetRuntimeApiV1` 导出保留，仍是 UI 与 Runtime 之间唯一的接口。
+更新游戏根目录的 `xinput1_3.dll` 和 `gakumas-mod` 下的 `gmi_manager.bundle`、`gmi_shaders.bundle`。保留已有配置和 mods。通过 DMM 启动游戏，在主页菜单打开「MOD 管理」。点底部「服装」「发型」切换分类，开关旁会显示需要重启、配置错误或目标冲突等状态。点击右上角「返回」关闭。
 
-## 当前状态
+## 代码边界
 
-截至 2026-08-12，以下主链已经在目标游戏中完成实机验证：
+- [CampusUiProbe.cpp](src/CampusUiProbe.cpp) 负责菜单按钮、通用 Unity 接口解析、游戏内名称与缩略图，以及开关结果。入口使用普通菜单按钮，按实例识别并消费点击。
+- [ManagerScreen.inl](src/ManagerScreen.inl) 创建独立覆盖层。主菜单留在底层，关闭时销毁该层并释放本次打开所持的对象句柄。列表按快照建立，两页各自保留滚动位置。标题和目标文字禁用富文本。
+- [BuildManager.cs](unity/BuildManager.cs) 生成页面、开关和滚动区。每个按钮只向本页的信号对象写入点击。输入更新后检查公共标志，有点击时才查找对应行。菜单上的文字提供字体，缩略图不可用时显示类别占位。
+- `RuntimeClient` 通过 API v1 读取快照、请求变更和回读状态。管理器不写模型或配置文件。预制体缺失或损坏时保持原菜单，不改造系统设置。
+- RC4 的设置页实现可从提交 `4bd864c` 查阅。旧版签名和研究资料仅供历史排查。
 
-```text
-xinput1_3.dll 自动加载
-  → Runtime 初始化完成后调用 GkmmInitialize
-  → 读取 1451 字节 Runtime Mod 快照
-  → Hook MenuPresenter.SetEvent / CampusButtonBase.OnClicked
-  → 在主页菜单克隆“MOD 管理”入口
-  → 点击入口进入游戏原生 SettingWindow 返回栈
-  → 页面重构为“Mod 管理”及“服装 / 发型”分页
-  → 原生 SwitchButton 显示 Mod、写回状态并热更新当前会话
-```
+## 重建与测试
 
-当前实机截图和日志已经证明：
+常规编译直接使用仓库中的 UI bundle，无须安装 Unity。修改预制体后，在 PowerShell 7 运行 `manager\unity\Build.ps1`，可用 `-Editor` 指定 Unity 6000.0.67f1 的 Unity.exe。脚本在 build 下创建隔离工程，构建后回读并验证事件目标、射线命中、左右键隔离、空页和长列表，成功后更新 packaging。测试需要图形设备。普通 MOD 作者不用执行这一步。
 
-- 主页菜单会出现且只观察到一个“Mod 管理”入口；
-- 点击按钮不会卡死，点击动画和插件点击 Hook 均正常；
-- Runtime JSON 已被解析成稳定 `modId`、玩家文案和冲突状态；
-- 全屏管理页、服装/发型分页、滚动区域和原生开关可见；
-- 固定 Mod 行、服装官方缩略图、服装/发型 Master 名称已经可见；
-- 开关写回成功，页面状态和 Runtime 当前会话会立即刷新；
-- 管理器与 Mod Runtime 同处 `xinput1_3.dll`，与汉化 `version.dll` 保持独立。
+管理器日志位于 `gakumas-mod\mod-manager.log`。将已有配置的 logLevel 设为 info 可查看 `independent RC5 UI installed`、`independent canvas ready`、`independent screen closed`。错误默认可见。模型与物理仍记录到 `mod-plugin.log`。
 
-在上述实机基线上，当前源码和部署版还包括：
-
-- Runtime JSON 解析已从 `CampusUiProbe.cpp` 拆到独立快照模块；
-- Presentation Model 保留稳定 `modId`，并生成服装/发型、自动互斥冲突和配置异常状态；
-- 从普通页面进入“Mod 管理”时写入 `SelectedButtonType=Setting` 并调用 `OutGameMenuPresenter.OnSelected()`，由游戏创建新的 `SettingTopScreen` 窗口实例；若当前已经是系统设置页则原位复用，不再重复压入同类页面；
-- 只对这次导航重构设置页：标题改为“Mod 管理”，底部改为“服装 / 发型”两个分页；
-- 页面复用设置页的 `ScrollRect`、分页控件和“垂直同步”原生 `SwitchButton` 行；
-- 每个 Mod 都保留稳定 `modId`，开关通过 Runtime API v1 写回并在成功后重新读取快照；
-- 开关会热更新 Runtime 当前会话并写回 Manifest；写入失败时恢复滑块并显示错误；
-- 同一服装或发型只允许一个 Mod 开启；已有 Mod 开启时拒绝新项并显示占用者，启动时若多项冲突则将冲突组全部关闭；
-- Release x64 构建和独立 Presentation Model 测试已通过；
-- 日志前缀已加入 PID/进程名，Runtime 模块只接受 `xinput1_3.dll`；
-- 共享 UI 类型按完整托管名称跨程序集解析；全屏页能力与主页入口 Hook 已解耦，页面符号失败不再删除入口。
-- 18:12 实机确认 Presenter 路径会打开原设置页，但 `SettingTopScreenPresenter.SetEvent()` 未实际经过 Hook；当前版本改由主线程 `EventSystem.Update()` 发现已初始化的设置 Tab 后执行重构。
-- 18:20–18:21 实机确认全屏组合、分页和逐项开关可用，同时暴露了重复点击误进设置页、开关后按启用状态换位以及临时行缺少目标信息的问题；当前源码已修复重复导航和稳定排序，并接入 Master 目标名称及正式固定行结构。
-- 固定行优先克隆游戏已加载的官方服装缩略图组件；组件尚未进入当前资源上下文时使用游戏字体的“服 / 发”占位，避免退回纯文字布局。
-- 后续截图已确认固定行、服装 Master 名称和官方服装缩略图可见；同时确认开关写入成功后视觉状态会被原生组件二次反转，发型的完整资源名未能按逻辑 ID 命中 `CostumeHead`。
-- 当前源码在 `EventSystem.Update()` 原始输入处理结束后统一校正开关视觉状态，并归一化发型逻辑 ID、`mdl_chr_` 前缀、资源路径和 `_hair` 后缀；后续实机日志和截图已确认开关连续校正、发型名称“月村手毬 · 公主皇冠”命中。
-- 发型预览走和服装同一条 `CostumeThumbnailView.Set(ICostume)`：master `CostumeHead` 实现 `ICostume`。早先只调基类 `ThumbnailViewBase.Set(assetName)` 的写法会留下未初始化的空态标签并丢失长按详情，已删除。
-- Runtime 启动时注册全部有效替换候选但仍保持 AssetBundle 懒加载；标准 `SkinnedMeshRenderer` 规则会保存替换前的 Mesh、材质和骨骼绑定。关闭和重新开启的热切换主链已经实机生效，热 ON 后直接回主页颜色即正确（2026-08-09，12 轮 ON/OFF 验证）。错误的底层材质数组 icall 实验 Hook 已撤回；托管 `set_sharedMaterials` / `set_materials` Hook 仍保留兼容性诊断，并用于唤醒延迟热重应用。整对象替换和附加式规则仍按重新加载资源降级。
-- 2026-08-12 已用 `hmsz-fuyuko-icu` 实机确认“管理页 ON 时当前无 Renderer”的分支：
-  `hotInstances=0` 后请求进入延迟队列，返回主页时资源加载路径完成替换，Renderer 生命周期以
-  `alreadyPatched=1` 清队列；不再要求先进一次换装页。`atbm-cstm-0140` 的同分支尚未单独复验。
-- 导航现在按页面身份幂等处理：Mod 页再次点“Mod 管理”只关闭菜单层；系统设置页点“Mod 管理”原位重构；Mod 页点系统设置则调用游戏的 `ICampusScreen.Reload()` 原位恢复干净设置页，避免多个 `SettingTopScreen` 交叉压栈。Reload 同时失效当前 `MenuView` 的注入缓存，使同地址菜单重新创建“Mod 管理”入口。
-
-当前 Release 构建和部署哈希以对应 release notes 与本机 `Get-FileHash` 结果为准，不在多份
-设计文档中手抄，避免构建更新后产生第二套“当前哈希”。
-
-## 当前 UI 的边界
-
-12:23 实机验证的是 M1 文本探针；18:20 起的截图已经验证真实全屏管理页。当前边界是：
-
-- 12:23 历史基线由 `MenuSubButtonView` 放大而成，确实只有文字而没有合格的面板背景；该路径已废弃；
-- 当前页面进入游戏原生设置窗口和返回栈，不再在主页 Canvas 上覆盖文字；
-- 原生滚动区域、服装/发型分页、逐项开关和写回后刷新已经实机确认；
-- 新固定行、服装 Master 名称、官方服装缩略图和发型 Master 名称已由截图确认；发型官方预览图直连路径待复验；
-- Runtime 写回、开关视觉校正和标准替换热开关主链均已由实机确认；
-- 热 ON 后直接回主页颜色错误已于 2026-08-09 解决（真因是换空间漏搬法线/切线），同会话
-  12 轮 ON/OFF 的贴图还原与克隆释放全部配对；底栏星形分隔与橙条长度两个 UI 缺陷已于
-  2026-08-02 确认修复；
-- 管理页切换时无目标 Renderer 的延迟 ON 已于 2026-08-12 用 `hmsz-fuyuko-icu` 确认；
-  `hotInstances=0` 是已排队状态，`alreadyPatched=1` 是资源路径先完成替换后的正常收口；
-- 三种幂等导航分支已由上一部署版日志确认；最新的 Reload 后菜单入口缓存失效补丁已部署，仍需复验；
-- 返回主页、重登、不同分辨率和长期重复打开的完整生命周期矩阵尚未验收。
-- 当前源码已补充 PID/进程名并清除 Bootstrap 过期文案，但尚待新实机日志确认。
-
-因此当前结论是：**M1 的入口和最小可见 UI 核心链路已通过，MVP 尚未完成。**
-
-## 产品要求
-
-- 第一版只管理 `gakumas-mod-runtime` 的 AssetBundle Mod；
-- “服装”和“发型”分栏或分页显示；
-- 一个 Mod 只对应一件服装或一个发型；
-- 使用游戏内官方名称和官方图标；
-- 普通玩家界面不显示资源 ID、`source`、`part`、Renderer 或文件路径；
-- 开关同时修改当前 Runtime 会话与下次启动配置；标准服装/发型替换应即时恢复或应用到已实例化角色，失败时保留日志并允许通过重选或重进场景降级；
-- 单个异常 Mod 或 UI 签名失效不能导致游戏崩溃。
-
-## 仓库关系
-
-```text
-version.dll       汉化插件，独立，不参与本项目
-xinput1_3.dll     Runtime（Mod 扫描、替换、Runtime API）+ 本目录的游戏内管理 UI
-```
-
-
-## 文档入口
-
-- [`docs/PROJECT_PLAN.md`](docs/PROJECT_PLAN.md)：产品要求、架构、里程碑和完整验收标准；
-- [`docs/UI_FLOW.md`](docs/UI_FLOW.md)：当前源码流程、最新实机证据、限制和接手步骤；
-- [`docs/SIGNATURE_MATRIX.md`](docs/SIGNATURE_MATRIX.md)：当前 PC 已验证/待验证的 IL2CPP 成员；
-- [`docs/RESEARCH_SOURCES.md`](docs/RESEARCH_SOURCES.md)：metadata、dump 和日志的证据等级；
-- [`../docs/lessons-learned.md`](../docs/lessons-learned.md)：**反面教训汇总**（证伪的结论、撤回的实现、废弃的 UI 路线）；
-- [`../docs/roadmap.md`](../docs/roadmap.md)：已实现能力、实机状态、当前边界与未解项。
-
-
-## 构建与实机日志
-
-管理器是 `gakumas-mod-runtime` 仓库下的子目录 `manager/`，和 Runtime 编进同一个
-`xinput1_3.dll`（根 `premake5.lua` 的 `gakumas_mod_runtime` 项目），不携带第三方源码：
-
-| 依赖 | 来自 | 用途 |
-|---|---|---|
-| `deps/minhook` | 仓库根 | UI hook 与 Runtime 共用同一份 |
-| `src/deps/nlohmann/json.hpp` | 同上 | `src/RuntimeModSnapshot.cpp` 直接 `#include` |
-| `src/deps/UnityResolve/UnityResolve.hpp` | 同上 | `src/CampusUiProbe.cpp` 直接 `#include` |
-| `src/runtime/ModRuntimeApi.h` | 同上 | Runtime API v1 的**唯一**定义，不再有子目录副本 |
-
-### 生成 sln 并编译
-
-Visual Studio 2022 / MSBuild Release x64：
-
-在**仓库根**执行，管理器没有自己的 sln：
-
-```powershell
-.\tools\package.ps1 -Version dev
-```
-
-`mod_presentation_tests` 是不依赖游戏的离线测试，直接运行
-`build\bin\x64\Release\mod_presentation_tests.exe` 即可。
-
-产物：
-
-```text
-build\bin\x64\Release\xinput1_3.dll
-```
-
-部署到：
-
-```text
-<游戏目录>\xinput1_3.dll
-```
-
-游戏必须由用户手动启动。管理器日志位于：
-
-```text
-<游戏目录>\gakumas-mod\mod-manager.log
-```
-
-日志等级由 `gakumas-mod/config.json` 的 `logLevel` 控制，与 Runtime 共用，默认
-`"error"`：本文件里那些 `Mod menu: ...` 诊断行属于 info，默认不写。排查时把它改成
-`"info"`。只有会关闭功能的行（入口未注入、注入 faulted、页面组合 faulted 等）保留在
-error 级，默认也能看到。
-
-## 下一步
-
-1. 执行 Mod → 设置 → 菜单，确认 Reload 后“Mod 管理”入口仍存在；再验证设置 → Mod 与 Mod → Mod 不叠页；
-2. 用 `atbm-cstm-0140` 复验“当前无 Renderer → ON 排队 → 返回主页自动生效”；
-3. 打开发型分页，确认“月村手毬 · 公主皇冠”通过 CostumeHead 自身资源显示官方预览图；
-4. 实机触发启动时冲突组全关和运行中新 Mod 拒绝开启两种提示；
-5. 完成返回主页、重登、分辨率、异常降级和长期重复打开测试。
+具体实机步骤见 [UI 验收](docs/UI_FLOW.md)。

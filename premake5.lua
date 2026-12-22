@@ -83,6 +83,7 @@ workspace "gakumas_mod_runtime"
 			-- cross-module handshake.  See manager/README.md.
 			"./manager/include/gkmm/**.hpp",
 			"./manager/src/**.cpp",
+			"./manager/src/**.inl",
 		}
 
 		includedirs {

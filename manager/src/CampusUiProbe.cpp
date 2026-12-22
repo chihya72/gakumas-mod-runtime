@@ -46,12 +46,8 @@ namespace GakumasModManager {
         constexpr std::int32_t kTemplateButtonType = 40;
         constexpr std::int32_t kEntryIconButtonType = 9;  // MenuButtonType.Costume
 
-        using AfterInitFn = void(UNITY_CALLING_CONVENTION*)(void* self, void* method);
         using SetEventFn = void(UNITY_CALLING_CONVENTION*)(void* self, void* method);
-        using SettingSetEventFn = void(UNITY_CALLING_CONVENTION*)(void* self, void* method);
         using EventSystemUpdateFn = void(UNITY_CALLING_CONVENTION*)(void* self, void* method);
-        // OnSelected takes no arguments: the clicked entry is written to the
-        // presenter's SelectedButtonType property first and read back here.
         using PressFn = void(UNITY_CALLING_CONVENTION*)(void* self, void* method);
         using ObjectGetClassFn = void* (*)(void* obj);
         using ClassGetNameFn = const char* (*)(const void* klass);
@@ -78,25 +74,12 @@ namespace GakumasModManager {
 
         std::atomic<bool> g_started{false};
 
-        AfterInitFn g_afterInitOriginal{};
         SetEventFn g_setEventOriginal{};
-        SettingSetEventFn g_settingSetEventOriginal{};
         EventSystemUpdateFn g_eventSystemUpdateOriginal{};
         PressFn g_pressOriginal{};
-        // The Button component on our injected entry, matched by identity.
-        void* g_modButton{};
-        // The current out-game menu presenter and its real Setting button.  The
-        // button is retained as a route-presence check; navigation itself is
-        // dispatched through SelectedButtonType + OutGameMenuPresenter.OnSelected.
-        void* g_menuPresenterInstance{};
-        void* g_menuViewInstance{};
-        void* g_settingButton{};
-        void* g_menuCloseButton{};
-        // Captured from OutGameFooterPresenter.SetEvent: the footer owns the
-        // global menu layer and is the only object that can close it.
-        void* g_footerPresenter{};
-        const void* g_closeGlobalMenu{};
-        SetEventFn g_footerSetEventOriginal{};
+        const void *g_cloneRoot{}, *g_destroy{}, *g_alive{}, *g_find{}, *g_activeSelf{};
+        const void *g_getFont{}, *g_setFont{}, *g_setText{};
+        void* g_tmpType{};
 
         ObjectGetClassFn g_objectGetClass{};
         ClassGetNameFn g_classGetName{};
@@ -119,13 +102,6 @@ namespace GakumasModManager {
         UnityResolve::Field* g_commonViewField{};
         UnityResolve::Field* g_buttonField{};
         UnityResolve::Field* g_subButtonsField{};
-        UnityResolve::Field* g_textField{};
-        UnityResolve::Field* g_menuCloseButtonField{};
-        UnityResolve::Field* g_settingTabField{};
-        UnityResolve::Field* g_preferencePageViewField{};
-        UnityResolve::Field* g_vsyncToggleField{};
-        UnityResolve::Field* g_switchInnerButtonField{};
-        UnityResolve::Field* g_overlayTitleViewField{};
         UnityResolve::Field* g_menuButtonIconField{};
         UnityResolve::Field* g_menuButtonIconSettingField{};
 
@@ -136,13 +112,9 @@ namespace GakumasModManager {
         // first build call Instantiate(original, position, rotation) with two
         // arguments and take the game down.
         const void* g_getSubButton{};
-        const void* g_getButton{};
         const void* g_setCustomText{};
         const void* g_menuIconSettingGetSprite{};
         const void* g_imageSetSprite{};
-        const void* g_setSelectedButtonType{};
-        const void* g_outGameOnSelected{};
-        const void* g_reloadSettingScreen{};
         const void* g_cloneWithParent{};
         const void* g_getTransform{};
         const void* g_gameObjectGetTransform{};
@@ -150,37 +122,12 @@ namespace GakumasModManager {
         const void* g_getParent{};
         const void* g_getGameObject{};
         const void* g_setActive{};
-        const void* g_setAsLastSibling{};
         const void* g_getComponentByType{};
         const void* g_getComponentsInChildrenByType{};
-        const void* g_findObjectsOfTypeByType{};
-        const void* g_getChildCount{};
-        const void* g_getChild{};
-        const void* g_scrollGetContent{};
-        const void* g_tabGetPage{};
-        const void* g_tabGetButton{};
-        const void* g_tabSetCanFlick{};
-        const void* g_tabButtonSetText{};
-        const void* g_tabButtonSetForceWidth{};
-        void* g_tabButtonGroupType{};
-        const void* g_tabGroupSetSelectIndex{};
-        const void* g_tabGroupGetSelectedBarRect{};
-        const void* g_getUnityObjectName{};
-        void* g_barRefreshTransform{};
-        std::atomic<int> g_barRefreshFrames{0};
-        bool g_loggedTabBarChildren{false};
-        const void* g_switchSetIsOn{};
-        const void* g_switchSetDisabled{};
-        const void* g_campusTextSetText{};
-        const void* g_campusTextSetLocalizeKey{};
-        const void* g_overlayTitleSetTitle{};
-        const void* g_forceRebuildLayout{};
         const void* g_resourcesFindObjectsOfTypeAll{};
-        const void* g_rectGetAnchoredPosition{};
         const void* g_rectSetAnchoredPosition{};
         const void* g_rectGetSizeDelta{};
         const void* g_rectSetSizeDelta{};
-        const void* g_rectGetPivot{};
         const void* g_rectSetPivot{};
         const void* g_rectSetAnchorMin{};
         const void* g_rectSetAnchorMax{};
@@ -202,24 +149,7 @@ namespace GakumasModManager {
         const void* g_costumeThumbnailSetShowDetail{};
         const void* g_thumbnailSetGestureEnabled{};
 
-        void* g_settingScreenViewType{};
-        void* g_settingScreenPresenterType{};
-        void* g_scrollRectType{};
-        void* g_campusTextType{};
-        void* g_switchButtonType{};
-        void* g_campusSimpleTabType{};
         void* g_commonCostumeThumbnailType{};
-
-        std::atomic<bool> g_modScreenPending{false};
-        std::atomic<std::uint32_t> g_pendingPollFrames{0};
-        // Identity of the screen already composed as Mod management.  Keeping
-        // this separate from the transient menu prevents a second menu click
-        // from treating the old page as the newly routed Setting page.
-        void* g_activeModTab{};
-        // The home-menu entry has a much smaller dependency surface than the
-        // repurposed Setting screen.  Keep the entry alive even if a game update
-        // moves one of the full-screen controls to another assembly.
-        std::atomic<bool> g_fullScreenReady{false};
 
         struct ManagedArray {
             void* klass;
@@ -246,8 +176,9 @@ namespace GakumasModManager {
         };
 
         struct ModToggleBinding {
-            void* campusButton{};
-            void* switchButton{};
+            void* signal{};
+            void* on{};
+            void* off{};
             void* statusText{};
             std::string modId;
             std::string detailPrefix;
@@ -257,22 +188,19 @@ namespace GakumasModManager {
         };
 
         std::vector<ModToggleBinding> g_toggleBindings;
-        // Resources.FindObjectsOfTypeAll also returns the thumbnail components
-        // cloned into previous Mod screens. Reusing one of those clones as the
-        // next template compounds its RectTransform state and loses the
-        // original long-press interaction. Keep process-lifetime ownership so
-        // only genuine game-owned thumbnail components can become templates.
         std::unordered_set<void*> g_ownedThumbnailComponents;
 
         std::atomic<bool> g_injectionFaulted{false};
         // Which EnsureEntry step was in flight, so a fault names its own cause
         // instead of leaving the whole function as the suspect.
         std::atomic<int> g_injectStep{0};
-        // MenuView pointers whose current lifecycle already owns an injected
-        // entry. SettingTopScreen.Reload can retain the MenuView address while
-        // destroying its cloned children, so that route explicitly invalidates
-        // the current entry before the next MenuPresenter.SetEvent.
-        std::unordered_set<void*> g_injectedViews;
+        struct MenuEntry {
+            void* owner;
+            void* button;
+            void* handle;
+            void* ownerHandle;
+        };
+        std::vector<MenuEntry> g_entries;
 
         void LogF(const char* format, ...) {
             char message[1024]{};
@@ -446,64 +374,8 @@ namespace GakumasModManager {
             return components;
         }
 
-        std::vector<void*> FindActiveObjectsOfType(void* managedType) {
-            std::vector<void*> objects;
-            if (!managedType || !g_findObjectsOfTypeByType) return objects;
-            const auto array = static_cast<ManagedArray*>(Call(
-                g_findObjectsOfTypeByType,
-                nullptr,
-                {managedType},
-                "Object.FindObjectsOfType(Type)"));
-            if (!array || array->length > 4096) return objects;
-            objects.reserve(static_cast<std::size_t>(array->length));
-            for (std::uintptr_t index = 0; index < array->length; ++index) {
-                if (array->items[index]) objects.push_back(array->items[index]);
-            }
-            return objects;
-        }
-
-        void* FindActiveSettingTab(void* excludedTab = nullptr) {
-            std::int32_t firstIndex = 0;
-            for (const auto tab : FindActiveObjectsOfType(g_campusSimpleTabType)) {
-                if (tab == excludedTab) continue;
-                const auto firstPage = Call(
-                    g_tabGetPage, tab, {&firstIndex}, "poll setting tab GetPage(0)");
-                if (firstPage && std::strcmp(ClassNameOf(firstPage), "PreferenceTabPage") == 0) {
-                    return tab;
-                }
-            }
-            return nullptr;
-        }
-
-        bool IsActiveModTabPresent() {
-            if (!g_activeModTab) return false;
-            const auto tabs = FindActiveObjectsOfType(g_campusSimpleTabType);
-            if (std::find(tabs.begin(), tabs.end(), g_activeModTab) != tabs.end()) {
-                return true;
-            }
-            g_activeModTab = nullptr;
-            g_toggleBindings.clear();
-            return false;
-        }
-
-        bool IsDescendantOf(void* childTransform, void* ancestorTransform) {
-            for (int depth = 0; childTransform && depth < 64; ++depth) {
-                if (childTransform == ancestorTransform) return true;
-                childTransform = Call(g_getParent, childTransform, {}, "Transform.get_parent");
-            }
-            return false;
-        }
-
-        void SetCampusText(void* campusText, const std::string& value, const char* label) {
-            if (!campusText) return;
-            Call(g_campusTextSetLocalizeKey,
-                 campusText,
-                 {UnityResolve::UnityType::String::New("")},
-                 "clear CampusText localization key");
-            Call(g_campusTextSetText,
-                 campusText,
-                 {UnityResolve::UnityType::String::New(value)},
-                 label);
+        void SetCampusText(void* text, const std::string& value, const char* label) {
+            if (text) Call(g_setText, text, {UnityResolve::UnityType::String::New(value)}, label);
         }
 
         std::string ManagedStringValue(
@@ -715,126 +587,6 @@ namespace GakumasModManager {
             return IsSettledStatus(status)
                 ? detailPrefix
                 : detailPrefix + "\n" + status;
-        }
-
-        void ConfigureTitleAutoSize(void* campusText) {
-            if (!campusText) return;
-            bool enabled = true;
-            float minimum = 24.0f;
-            float maximum = 38.0f;
-            Call(FindMethodOnObject(campusText, "set_enableAutoSizing", 1),
-                 campusText,
-                 {&enabled},
-                 "Mod title enableAutoSizing");
-            Call(FindMethodOnObject(campusText, "set_fontSizeMin", 1),
-                 campusText,
-                 {&minimum},
-                 "Mod title fontSizeMin");
-            Call(FindMethodOnObject(campusText, "set_fontSizeMax", 1),
-                 campusText,
-                 {&maximum},
-                 "Mod title fontSizeMax");
-        }
-
-        bool GetRectValues(
-            void* rect,
-            Vector2& position,
-            Vector2& size,
-            Vector2& pivot) {
-            return rect
-                && CallValue(
-                    g_rectGetAnchoredPosition,
-                    rect,
-                    {},
-                    "RectTransform.get_anchoredPosition",
-                    position)
-                && CallValue(
-                    g_rectGetSizeDelta,
-                    rect,
-                    {},
-                    "RectTransform.get_sizeDelta",
-                    size)
-                && CallValue(
-                    g_rectGetPivot,
-                    rect,
-                    {},
-                    "RectTransform.get_pivot",
-                    pivot);
-        }
-
-        void InsetTextForThumbnail(void* campusText, const float inset) {
-            const auto rect = Call(
-                g_getTransform, campusText, {}, "row text get_transform");
-            Vector2 position;
-            Vector2 size;
-            Vector2 pivot;
-            if (!GetRectValues(rect, position, size, pivot)) return;
-            position.x += inset * (1.0f - pivot.x);
-            size.x -= inset;
-            Call(g_rectSetAnchoredPosition,
-                 rect,
-                 {&position},
-                 "inset Mod row text position");
-            Call(g_rectSetSizeDelta,
-                 rect,
-                 {&size},
-                 "inset Mod row text width");
-        }
-
-        bool AttachCategoryPlaceholder(
-            void* rowTransform,
-            void* titleText,
-            const ModCategory category) {
-            const auto sourceObject = Call(
-                g_getGameObject, titleText, {}, "placeholder source get_gameObject");
-            if (!sourceObject) return false;
-            bool worldPositionStays = false;
-            const auto cloneObject = Call(
-                g_cloneWithParent,
-                nullptr,
-                {sourceObject, rowTransform, &worldPositionStays},
-                "clone game-styled category placeholder");
-            const auto marker = cloneObject
-                ? Call(
-                    g_getComponentByType,
-                    cloneObject,
-                    {g_campusTextType},
-                    "placeholder GetComponent(CampusText)")
-                : nullptr;
-            const auto rect = cloneObject
-                ? Call(
-                    g_gameObjectGetTransform,
-                    cloneObject,
-                    {},
-                    "placeholder get_transform")
-                : nullptr;
-            if (!marker || !rect) return false;
-            Vector2 anchor{0.0f, 0.5f};
-            Vector2 pivot{0.0f, 0.5f};
-            Vector2 position{48.0f, 0.0f};
-            Vector2 size{112.0f, 112.0f};
-            Call(g_rectSetAnchorMin,
-                 rect,
-                 {&anchor},
-                 "placeholder set_anchorMin");
-            Call(g_rectSetAnchorMax,
-                 rect,
-                 {&anchor},
-                 "placeholder set_anchorMax");
-            Call(g_rectSetPivot, rect, {&pivot}, "placeholder set_pivot");
-            Call(g_rectSetAnchoredPosition,
-                 rect,
-                 {&position},
-                 "place category placeholder");
-            Call(g_rectSetSizeDelta,
-                 rect,
-                 {&size},
-                 "size category placeholder");
-            SetCampusText(
-                marker,
-                category == ModCategory::Costume ? "服" : "发",
-                "set category placeholder text");
-            return true;
         }
 
         void ConfigureThumbnailRect(void* rect) {
@@ -1091,127 +843,6 @@ namespace GakumasModManager {
                 : nullptr;
         }
 
-        void* FindActiveSettingPresenter(void* tab) {
-            if (!tab || !g_settingScreenPresenterType) return nullptr;
-            for (const auto presenter : FindActiveObjectsOfType(g_settingScreenPresenterType)) {
-                if (ReadReferenceField(presenter, g_settingTabField) == tab) {
-                    return presenter;
-                }
-            }
-            return nullptr;
-        }
-
-        // The global menu is owned by OutGameFooterPresenter, and only
-        // CloseGlobalMenu() actually tears the layer down.
-        //
-        // The previous implementation invoked CampusButtonBase.OnClicked() on
-        // MenuView._closeButton.  That is the same "fake click" shape already
-        // disproved at 18:06 for the Setting button: the body returns without
-        // running the behaviour the real input path would trigger, so the call
-        // reported success while the menu stayed on screen.  See the screenshot
-        // where the composed Mod page is visible *behind* an open menu.
-        bool CloseCurrentMenu() {
-            if (g_footerPresenter && g_closeGlobalMenu) {
-                Call(g_closeGlobalMenu, g_footerPresenter, {},
-                     "OutGameFooterPresenter.CloseGlobalMenu");
-                return true;
-            }
-            LogF("Mod menu: cannot close the menu footer=%d closeGlobalMenu=%d.",
-                 g_footerPresenter != nullptr, g_closeGlobalMenu != nullptr);
-            return false;
-        }
-
-        bool GuardedCloseCurrentMenu(void*) {
-            __try {
-                return CloseCurrentMenu();
-            }
-            __except (EXCEPTION_EXECUTE_HANDLER) {
-                LogError("Mod menu: closing the global menu faulted.");
-                return false;
-            }
-        }
-
-        bool ReloadActiveModScreenAsSettings() {
-            const auto tab = g_activeModTab;
-            const auto presenter = FindActiveSettingPresenter(tab);
-            if (!presenter || !g_reloadSettingScreen) {
-                LogF("Mod menu: cannot reload active Mod page presenter=%d reload=%d.",
-                     presenter != nullptr,
-                     g_reloadSettingScreen != nullptr);
-                return false;
-            }
-
-            bool reloadStarted = false;
-            Call(g_reloadSettingScreen,
-                 presenter,
-                 {},
-                 "SettingTopScreenPresenter.Reload",
-                 &reloadStarted);
-            if (!reloadStarted) return false;
-
-            // Reload recreates the SettingTopScreen through the game's own
-            // navigator.  Clear ownership before SetEvent runs so the fresh
-            // page remains the unmodified system settings page.
-            g_modScreenPending.store(false);
-            g_pendingPollFrames.store(0);
-            g_activeModTab = nullptr;
-            g_toggleBindings.clear();
-            if (g_menuViewInstance) {
-                g_injectedViews.erase(g_menuViewInstance);
-            }
-            g_modButton = nullptr;
-            Log("Mod menu: current menu entry cache invalidated for Setting reload.");
-            return true;
-        }
-
-        void DeactivateGameObject(void* gameObject, const char* label) {
-            if (!gameObject) return;
-            bool active = false;
-            Call(g_setActive, gameObject, {&active}, label);
-        }
-
-        void* FindScrollContent(void* page, void* requiredDescendant) {
-            void* fallback{};
-            for (const auto scrollRect : ComponentsInChildren(page, g_scrollRectType)) {
-                const auto content = Call(
-                    g_scrollGetContent, scrollRect, {}, "ScrollRect.get_content");
-                if (!content) continue;
-                if (!fallback) fallback = content;
-                if (requiredDescendant && IsDescendantOf(requiredDescendant, content)) {
-                    return content;
-                }
-            }
-            return requiredDescendant ? nullptr : fallback;
-        }
-
-        std::vector<void*> RowTextsOutsideSwitch(void* rowTransform, void* switchTransform) {
-            std::vector<void*> result;
-            for (const auto text : ComponentsInChildren(rowTransform, g_campusTextType)) {
-                const auto textTransform = Call(
-                    g_getTransform, text, {}, "row text get_transform");
-                if (textTransform && switchTransform
-                    && IsDescendantOf(textTransform, switchTransform)) {
-                    continue;
-                }
-                result.push_back(text);
-            }
-            return result;
-        }
-
-        void* FindSwitchRowTemplate(void* switchButton, void* content) {
-            const auto switchTransform = Call(
-                g_getTransform, switchButton, {}, "template switch get_transform");
-            auto candidate = switchTransform
-                ? Call(g_getParent, switchTransform, {}, "template switch parent")
-                : nullptr;
-            for (int depth = 0; candidate && candidate != content && depth < 8; ++depth) {
-                const auto texts = RowTextsOutsideSwitch(candidate, switchTransform);
-                if (!texts.empty() && texts.size() <= 4) return candidate;
-                candidate = Call(g_getParent, candidate, {}, "template row parent");
-            }
-            return nullptr;
-        }
-
         const void* FindNonGenericMethodInClass(
             void* klass,
             const char* name,
@@ -1222,543 +853,25 @@ namespace GakumasModManager {
                 void* iterator{};
                 while (const auto method = g_classGetMethods(klass, &iterator)) {
                     if (g_methodIsGeneric && g_methodIsGeneric(method)) continue;
-                    const auto methodName = g_methodGetName(method);
-                    const auto methodNameLength = methodName ? std::strlen(methodName) : 0;
-                    const auto requestedLength = std::strlen(name);
-                    // Explicit interface implementations are named like
-                    // "Campus.Common.UI.ICampusSimpleTab.GetPage" in IL2CPP.
-                    // Treat the final dotted segment as the callable name.
-                    const bool nameMatches = methodName
-                        && (std::strcmp(methodName, name) == 0
-                            || (methodNameLength > requestedLength
-                                && methodName[methodNameLength - requestedLength - 1] == '.'
-                                && std::strcmp(methodName + methodNameLength - requestedLength,
-                                               name) == 0));
-                    if (nameMatches && g_methodGetParamCount(method) == argc) {
-                        return method;
-                    }
+                    if (std::strcmp(g_methodGetName(method), name) != 0 || g_methodGetParamCount(method) != argc)
+                        continue;
+                    // GetComponent(string) has the same arity. All three lookups here
+                    // require a System.Type, including inactive-child traversal.
+                    const auto type = g_methodGetParam(method, 0);
+                    auto typeName = type ? g_typeGetName(type) : nullptr;
+                    if (!typeName) continue;
+                    const bool matches = std::strcmp(typeName, "System.Type") == 0;
+                    g_il2cppFree(typeName);
+                    if (matches) return method;
                 }
             }
             return nullptr;
         }
 
-        void DeactivateContentChildren(void* content) {
-            std::int32_t childCount{};
-            if (!content || !CallValue(
-                    g_getChildCount,
-                    content,
-                    {},
-                    "Transform.get_childCount",
-                    childCount)
-                || childCount < 0 || childCount > 4096) {
-                return;
-            }
-            for (std::int32_t index = 0; index < childCount; ++index) {
-                const auto child = Call(g_getChild, content, {&index}, "Transform.GetChild");
-                const auto childObject = child
-                    ? Call(g_getGameObject, child, {}, "content child get_gameObject")
-                    : nullptr;
-                DeactivateGameObject(childObject, "hide original setting content");
-            }
-        }
+        bool Alive(void* obj);
 
-        bool CreateModRow(
-            void* rowTemplate,
-            void* content,
-            const MasterCatalog& masterCatalog,
-            const ModPresentationItem* item,
-            const char* emptyTitle,
-            const char* emptyDescription) {
-            if (!rowTemplate || !content) return false;
-            const auto templateObject = Call(
-                g_getGameObject, rowTemplate, {}, "row template get_gameObject");
-            if (!templateObject) return false;
-
-            bool worldPositionStays = false;
-            const auto cloneObject = Call(
-                g_cloneWithParent,
-                nullptr,
-                {templateObject, content, &worldPositionStays},
-                "clone setting switch row");
-            const auto cloneTransform = cloneObject
-                ? Call(g_gameObjectGetTransform, cloneObject, {}, "row clone get_transform")
-                : nullptr;
-            if (!cloneObject || !cloneTransform) return false;
-
-            bool active = true;
-            Call(g_setActive, cloneObject, {&active}, "activate Mod row");
-            Call(g_setAsLastSibling, cloneTransform, {}, "Mod row SetAsLastSibling");
-
-            const auto switches = ComponentsInChildren(cloneTransform, g_switchButtonType);
-            if (switches.empty()) {
-                Log("Mod menu: cloned setting row has no SwitchButton.");
-                return false;
-            }
-            const auto switchButton = switches.front();
-            const auto switchTransform = Call(
-                g_getTransform, switchButton, {}, "row switch get_transform");
-            const auto texts = RowTextsOutsideSwitch(cloneTransform, switchTransform);
-            const std::string title = item ? item->title : emptyTitle;
-            GameTargetPresentation target;
-            std::string detailPrefix;
-            std::string description = emptyDescription;
-            if (item) {
-                target = ResolveGameTarget(*item, masterCatalog);
-                detailPrefix = TargetDetailPrefix(item->category, target.displayText);
-                description = RowDetailText(detailPrefix, item->statusText);
-            }
-            if (!texts.empty()) SetCampusText(texts[0], title, "set Mod row title");
-            if (texts.size() > 1) SetCampusText(texts[1], description, "set Mod row status");
-            for (std::size_t index = 2; index < texts.size(); ++index) {
-                SetCampusText(texts[index], "", "clear Mod row extra text");
-            }
-            if (item && !texts.empty()) {
-                ConfigureTitleAutoSize(texts[0]);
-                const bool hasOfficialThumbnail = AttachOfficialGameThumbnail(
-                    cloneTransform,
-                    item->category == ModCategory::Hair
-                        ? target.costumeHead
-                        : target.costume);
-                if (!hasOfficialThumbnail) {
-                    AttachCategoryPlaceholder(
-                        cloneTransform, texts[0], item->category);
-                }
-                for (const auto text : texts) {
-                    InsetTextForThumbnail(text, 136.0f);
-                }
-            }
-
-            bool animate = false;
-            bool isOn = item && item->configuredEnabled;
-            Call(g_switchSetIsOn,
-                 switchButton,
-                 {&isOn, &animate},
-                 "SwitchButton.SetIsOn");
-
-            bool disabled = !item || item->state == ModDisplayState::ConfigurationError;
-            Call(g_switchSetDisabled,
-                 switchButton,
-                 {&disabled},
-                 "SwitchButton.SetDisabled");
-            if (!item) {
-                const auto switchObject = switchTransform
-                    ? Call(g_getGameObject, switchTransform, {}, "empty switch get_gameObject")
-                    : nullptr;
-                DeactivateGameObject(switchObject, "hide empty-state switch");
-                return true;
-            }
-
-            const auto campusButton = ReadReferenceField(switchButton, g_switchInnerButtonField);
-            if (!disabled && campusButton) {
-                g_toggleBindings.push_back({
-                    campusButton,
-                    switchButton,
-                    texts.size() > 1 ? texts[1] : nullptr,
-                    item->modId,
-                    detailPrefix,
-                    item->configuredEnabled,
-                    item->configuredEnabled,
-                    false,
-                });
-            }
-            return true;
-        }
-
-        void PopulateModPage(
-            void* content,
-            void* rowTemplate,
-            const MasterCatalog& masterCatalog,
-            const std::vector<ModPresentationItem>& items,
-            const char* emptyTitle) {
-            if (!content) return;
-            DeactivateContentChildren(content);
-            if (items.empty()) {
-                CreateModRow(
-                    rowTemplate,
-                    content,
-                    masterCatalog,
-                    nullptr,
-                    emptyTitle,
-                    "请将符合规范的 Mod 放入 Mods 目录。");
-            } else {
-                for (const auto& item : items) {
-                    CreateModRow(
-                        rowTemplate, content, masterCatalog, &item, "", "");
-                }
-            }
-            Call(g_forceRebuildLayout,
-                 nullptr,
-                 {content},
-                 "LayoutRebuilder.ForceRebuildLayoutImmediate");
-        }
-
-        void SetComponentActive(void* component, const bool active, const char* label) {
-            const auto gameObject = component
-                ? Call(g_getGameObject, component, {}, label)
-                : nullptr;
-            if (!gameObject) return;
-            auto value = active;
-            Call(g_setActive, gameObject, {&value}, label);
-        }
-
-        // The orange selection bar is initialized from GetBarSize(), which still
-        // sees the serialized three-tab list after the spare tab is hidden.  The
-        // native SetSelectIndex path only moves the selected button; it does not
-        // change SelectedBarRect.sizeDelta.  Set the rect directly after layout.
-        std::string UnityObjectName(void* unityObject) {
-            return g_getUnityObjectName
-                ? ManagedStringValue(unityObject, g_getUnityObjectName, "Object.get_name")
-                : std::string{};
-        }
-
-        void RefreshTabSelectionBar(void* barTransform) {
-            if (!barTransform || !g_tabButtonGroupType || !g_tabGroupGetSelectedBarRect
-                || !g_rectGetSizeDelta || !g_rectSetSizeDelta) {
-                LogF("Mod menu: selection bar refresh unavailable type=%d selectedBar=%d getSize=%d setSize=%d.",
-                     g_tabButtonGroupType != nullptr,
-                     g_tabGroupGetSelectedBarRect != nullptr,
-                     g_rectGetSizeDelta != nullptr,
-                     g_rectSetSizeDelta != nullptr);
-                return;
-            }
-            Call(g_forceRebuildLayout, nullptr, {barTransform},
-                 "rebuild tab bar layout");
-            for (const auto group : FindActiveObjectsOfType(g_tabButtonGroupType)) {
-                const auto groupTransform = Call(g_getTransform, group, {},
-                                                 "tab group get_transform");
-                if (groupTransform != barTransform) continue;
-                // Initialize() positioned the indicator while the serialized
-                // three-tab layout was still active.  Force a 1 -> 0 native
-                // position pass so an already-selected index cannot early-out;
-                // SetSelectIndex moves the rect but does not change its size,
-                // so the explicit size write below is still required.
-                if (g_tabGroupSetSelectIndex) {
-                    std::int32_t secondIndex = 1;
-                    Call(g_tabGroupSetSelectIndex,
-                         group,
-                         {&secondIndex},
-                         "CampusSimpleTabButtonGroup.SetSelectIndex(1)");
-                    std::int32_t firstIndex = 0;
-                    Call(g_tabGroupSetSelectIndex,
-                         group,
-                         {&firstIndex},
-                         "CampusSimpleTabButtonGroup.SetSelectIndex(0)");
-                }
-                const auto selectedBar = Call(
-                    g_tabGroupGetSelectedBarRect,
-                    group,
-                    {},
-                    "CampusSimpleTabButtonGroup.get_SelectedBarRect");
-                Vector2 size;
-                if (!selectedBar || !CallValue(
-                        g_rectGetSizeDelta,
-                        selectedBar,
-                        {},
-                        "SelectedBarRect.get_sizeDelta",
-                        size)) {
-                    Log("Mod menu: SelectedBarRect was unavailable after layout rebuild.");
-                    return;
-                }
-                // The two visible tabs are forced to 492 units each.  IDA shows
-                // GetBarSize() subtracting _barMargin on both sides; the
-                // serialized CampusSimpleTabButtonGroup margin is 56 units.
-                constexpr float twoTabButtonWidth = 492.0f;
-                constexpr float selectedBarMargin = 56.0f;
-                const auto twoTabBarWidth =
-                    twoTabButtonWidth - (2.0f * selectedBarMargin);
-                size.x = twoTabBarWidth > 0.0f ? twoTabBarWidth : 0.0f;
-                Call(g_rectSetSizeDelta,
-                     selectedBar,
-                     {&size},
-                     "SelectedBarRect.set_sizeDelta(two tabs)");
-                LogF("Mod menu: selected bar width forced to %.1f (height %.1f).",
-                     size.x,
-                     size.y);
-                return;
-            }
-            Log("Mod menu: no tab button group matched the tab bar; selection bar left as is.");
-        }
-
-        // Calling the direct size fix inside composition is too early: the widths
-        // set through SetForceWidth reach the layout on a later frame.  Re-run it
-        // for a few frames from the EventSystem hook instead.
-        void PumpDeferredSelectionBarRefresh() {
-            if (!g_barRefreshTransform) return;
-            const auto remaining = g_barRefreshFrames.fetch_sub(1);
-            if (remaining <= 0) {
-                g_barRefreshTransform = nullptr;
-                g_barRefreshFrames.store(0);
-                Log("Mod menu: tab selection bar refresh finished.");
-                return;
-            }
-            RefreshTabSelectionBar(g_barRefreshTransform);
-        }
-
-        // One-shot dump of the tab bar's children.  The first attempt hid the
-        // sibling immediately before the third button and the extra star stayed
-        // on screen, so the real child order is not button/separator/button.
-        void LogTabBarChildren(void* barTransform) {
-            if (!barTransform || g_loggedTabBarChildren) return;
-            std::int32_t childCount{};
-            if (!CallValue(g_getChildCount, barTransform, {},
-                           "tab bar get_childCount", childCount)
-                || childCount <= 0 || childCount > 256) {
-                return;
-            }
-            g_loggedTabBarChildren = true;
-            // The stars are in none of the tab bar's own nodes: the bar holds
-            // Background (no children), four buttons (TouchArea/ScaleRoot/Light)
-            // and Overlay (SelectImage, which is the orange indicator).  So they
-            // belong to the surrounding frame -- dump the parent's children too.
-            if (const auto parent = Call(g_getParent, barTransform, {}, "tab bar parent")) {
-                std::int32_t siblingCount{};
-                if (CallValue(g_getChildCount, parent, {},
-                              "tab bar parent get_childCount", siblingCount)
-                    && siblingCount > 0 && siblingCount <= 64) {
-                    const auto parentObject = Call(g_getGameObject, parent, {}, "tab bar parent object");
-                    LogF("Mod menu: tab bar parent=%p name=\"%s\" children=%d",
-                         parent,
-                         parentObject ? UnityObjectName(parentObject).c_str() : "<null>",
-                         siblingCount);
-                    for (std::int32_t sibling = 0; sibling < siblingCount; ++sibling) {
-                        const auto node = Call(g_getChild, parent, {&sibling}, "tab bar sibling");
-                        const auto nodeObject = node
-                            ? Call(g_getGameObject, node, {}, "tab bar sibling object")
-                            : nullptr;
-                        LogF("Mod menu:   sibling[%d] transform=%p name=\"%s\"",
-                             sibling,
-                             node,
-                             nodeObject ? UnityObjectName(nodeObject).c_str() : "<null>");
-                    }
-                }
-            }
-            for (std::int32_t index = 0; index < childCount; ++index) {
-                const auto child = Call(g_getChild, barTransform, {&index}, "tab bar GetChild");
-                const auto object = child
-                    ? Call(g_getGameObject, child, {}, "tab bar child get_gameObject")
-                    : nullptr;
-                const auto name = object ? UnityObjectName(object) : std::string{"<null>"};
-                LogF("Mod menu: tab bar child[%d] transform=%p name=\"%s\"",
-                     index, child, name.c_str());
-                // The stars are not siblings of the buttons, and they sit at the
-                // three-tab boundaries, so they belong to the decorative nodes.
-                if (name != "Background" && name != "Overlay"
-                    && name.rfind("CampusSimpleTabButton", 0) != 0) {
-                    continue;
-                }
-                std::int32_t innerCount{};
-                if (!CallValue(g_getChildCount, child, {},
-                               "decor get_childCount", innerCount)
-                    || innerCount <= 0 || innerCount > 64) {
-                    continue;
-                }
-                for (std::int32_t inner = 0; inner < innerCount; ++inner) {
-                    const auto grandChild = Call(g_getChild, child, {&inner}, "decor GetChild");
-                    const auto grandObject = grandChild
-                        ? Call(g_getGameObject, grandChild, {}, "decor child get_gameObject")
-                        : nullptr;
-                    LogF("Mod menu:   %s child[%d] transform=%p name=\"%s\"",
-                         name.c_str(),
-                         inner,
-                         grandChild,
-                         grandObject ? UnityObjectName(grandObject).c_str() : "<null>");
-                }
-            }
-        }
-
-        void HideTabButtonLight(void* button) {
-            if (!button) return;
-            const auto buttonTransform = Call(
-                g_getTransform,
-                button,
-                {},
-                "tab button get_transform for Light");
-            std::int32_t childCount{};
-            if (!buttonTransform || !CallValue(
-                    g_getChildCount,
-                    buttonTransform,
-                    {},
-                    "tab button get_childCount for Light",
-                    childCount)
-                || childCount <= 0 || childCount > 64) {
-                return;
-            }
-            for (std::int32_t index = 0; index < childCount; ++index) {
-                const auto child = Call(
-                    g_getChild,
-                    buttonTransform,
-                    {&index},
-                    "tab button GetChild for Light");
-                const auto object = child
-                    ? Call(g_getGameObject, child, {}, "tab Light get_gameObject")
-                    : nullptr;
-                if (!object || UnityObjectName(object) != "Light") continue;
-                SetComponentActive(child, false, "hide hair tab Light");
-                LogF("Mod menu: hidden tab button Light child=%p.", child);
-                return;
-            }
-            Log("Mod menu: hair tab Light child was not found.");
-        }
-
-        // The tab bar itself has no separator nodes.  The decorative star is a
-        // Light child on each CampusSimpleTabButton, so hiding the spare button
-        // is not enough; hide the hair tab's Light explicitly.
-        void HideSeparatorBeforeTab(void* hiddenButton, void* lastVisibleButton) {
-            const auto hiddenTransform = hiddenButton
-                ? Call(g_getTransform, hiddenButton, {}, "hidden tab get_transform")
-                : nullptr;
-            const auto barTransform = hiddenTransform
-                ? Call(g_getParent, hiddenTransform, {}, "tab bar get_parent")
-                : nullptr;
-            std::int32_t childCount{};
-            if (!barTransform
-                || !CallValue(g_getChildCount, barTransform, {},
-                              "tab bar get_childCount", childCount)
-                || childCount <= 0 || childCount > 256) {
-                Log("Mod menu: tab separator parent is unavailable; separator left visible.");
-                return;
-            }
-            const auto keepTransform = lastVisibleButton
-                ? Call(g_getTransform, lastVisibleButton, {}, "last tab get_transform")
-                : nullptr;
-
-            // There is no sibling separator to hide.  Keep the diagnostic dump,
-            // then schedule the direct SelectedBarRect correction.
-            (void)childCount;
-            (void)hiddenTransform;
-            (void)keepTransform;
-            LogTabBarChildren(barTransform);
-            // Schedule the indicator recompute for the following frames.
-            g_barRefreshTransform = barTransform;
-            g_barRefreshFrames.store(8);
-        }
-
-        bool ComposeModScreen(void* tab) {
-            // Opening the sheet is the only user-driven main-thread moment we
-            // get while the wrong colours are still on screen behind it.
-            GakumasMod::Runtime::AuditLivePatches("mod menu opened");
-            ModPresentationModel model;
-            if (!LoadPresentationModel(model)) {
-                Log("Mod menu: full-screen composition stopped because the Runtime is unavailable.");
-                return false;
-            }
-
-            if (!tab) {
-                Log("Mod menu: active Setting CampusSimpleTab is null.");
-                return false;
-            }
-
-            std::int32_t firstIndex = 0;
-            std::int32_t secondIndex = 1;
-            std::int32_t thirdIndex = 2;
-            const auto costumePage = Call(g_tabGetPage, tab, {&firstIndex}, "tab GetPage(0)");
-            const auto hairPage = Call(g_tabGetPage, tab, {&secondIndex}, "tab GetPage(1)");
-            const auto unusedPage = Call(g_tabGetPage, tab, {&thirdIndex}, "tab GetPage(2)");
-            const auto costumeButton = Call(g_tabGetButton, tab, {&firstIndex}, "tab GetButton(0)");
-            const auto hairButton = Call(g_tabGetButton, tab, {&secondIndex}, "tab GetButton(1)");
-            const auto unusedButton = Call(g_tabGetButton, tab, {&thirdIndex}, "tab GetButton(2)");
-            if (!costumePage || !hairPage || !costumeButton || !hairButton) {
-                Log("Mod menu: Setting tabs or pages are incomplete.");
-                return false;
-            }
-
-            Call(g_tabButtonSetText,
-                 costumeButton,
-                 {UnityResolve::UnityType::String::New("服装")},
-                 "set costume tab text");
-            Call(g_tabButtonSetText,
-                 hairButton,
-                 {UnityResolve::UnityType::String::New("发型")},
-                 "set hair tab text");
-            float halfWidth = 492.0f;
-            Call(g_tabButtonSetForceWidth,
-                 costumeButton,
-                 {&halfWidth},
-                 "set costume tab width");
-            Call(g_tabButtonSetForceWidth,
-                 hairButton,
-                 {&halfWidth},
-                 "set hair tab width");
-            SetComponentActive(unusedPage, false, "hide unused setting page");
-            SetComponentActive(unusedButton, false, "hide unused setting tab");
-            HideTabButtonLight(hairButton);
-            HideSeparatorBeforeTab(unusedButton, hairButton);
-            bool canFlick = false;
-            Call(g_tabSetCanFlick, tab, {&canFlick}, "disable setting tab flick");
-
-            const auto settingViews = FindActiveObjectsOfType(g_settingScreenViewType);
-            const auto settingView = settingViews.empty() ? nullptr : settingViews.front();
-            const auto overlayTitle = ReadReferenceField(settingView, g_overlayTitleViewField);
-            if (overlayTitle) {
-                Call(g_overlayTitleSetTitle,
-                     overlayTitle,
-                     {UnityResolve::UnityType::String::New("MOD 管理")},
-                     "OverlayTitleView.SetTitle");
-            }
-
-            const auto preferenceView = ReadReferenceField(
-                costumePage, g_preferencePageViewField);
-            const auto templateSwitch = ReadReferenceField(
-                preferenceView, g_vsyncToggleField);
-            const auto templateSwitchTransform = templateSwitch
-                ? Call(g_getTransform,
-                       templateSwitch,
-                       {},
-                       "VSync SwitchButton get_transform")
-                : nullptr;
-            const auto costumeContent = FindScrollContent(
-                costumePage, templateSwitchTransform);
-            const auto hairContent = FindScrollContent(hairPage, nullptr);
-            const auto rowTemplate = FindSwitchRowTemplate(
-                templateSwitch, costumeContent);
-            if (!preferenceView || !templateSwitch || !costumeContent
-                || !hairContent || !rowTemplate) {
-                LogF("Mod menu: setting template incomplete preference=%d switch=%d "
-                     "contents=%d/%d row=%d.",
-                     preferenceView != nullptr,
-                     templateSwitch != nullptr,
-                     costumeContent != nullptr,
-                     hairContent != nullptr,
-                     rowTemplate != nullptr);
-                return false;
-            }
-
-            g_toggleBindings.clear();
-            const auto masterCatalog = LoadMasterCatalog();
-            PopulateModPage(
-                costumeContent,
-                rowTemplate,
-                masterCatalog,
-                model.costumeMods,
-                "暂无服装 Mod");
-            PopulateModPage(
-                hairContent,
-                rowTemplate,
-                masterCatalog,
-                model.hairMods,
-                "暂无发型 Mod");
-            g_activeModTab = tab;
-            LogF("Mod menu: full-screen Setting template composed rows=%zu tabs=2.",
-                 g_toggleBindings.size());
-            return true;
-        }
-
-        bool GuardedComposeModScreen(void* tab) {
-            __try {
-                return ComposeModScreen(tab);
-            }
-            __except (EXCEPTION_EXECUTE_HANDLER) {
-                g_toggleBindings.clear();
-                LogError("Mod menu: full-screen Setting composition faulted; original page retained.");
-                return false;
-            }
-        }
-
-        // Clone one existing sub button, retag it and register it under our own
-        // key.  Runs before the original SetEvent so the game wires the click.
         void* EnsureEntry(void* presenter) {
             g_injectStep.store(1);
-            g_menuPresenterInstance = presenter;
             if (!presenter || !g_commonViewField || g_commonViewField->offset < 0
                 || !g_subButtonsField || g_subButtonsField->offset < 0
                 || !g_buttonField || g_buttonField->offset < 0) {
@@ -1768,9 +881,14 @@ namespace GakumasModManager {
             const auto view = *reinterpret_cast<void**>(
                 static_cast<char*>(presenter) + g_commonViewField->offset);
             if (!view) return nullptr;
-            g_menuViewInstance = view;
-            g_menuCloseButton = ReadReferenceField(view, g_menuCloseButtonField);
-            if (g_injectedViews.contains(view)) return nullptr;
+            std::erase_if(g_entries, [](const MenuEntry& entry) {
+                if (Alive(entry.button) && Alive(entry.owner)) return false;
+                UnityResolve::Invoke<void>("il2cpp_gchandle_free", entry.handle);
+                UnityResolve::Invoke<void>("il2cpp_gchandle_free", entry.ownerHandle);
+                return true;
+            });
+            for (const auto& entry : g_entries)
+                if (entry.owner == view) return nullptr;
 
             g_injectStep.store(2);
             const auto dictionary = *reinterpret_cast<void**>(
@@ -1795,16 +913,6 @@ namespace GakumasModManager {
                 LogError("Mod menu: template has no CampusButton; entry not injected.");
                 return nullptr;
             }
-
-            std::int32_t settingType = 16;
-            const auto settingView = Call(
-                g_getButton, view, {&settingType}, "MenuView.GetButton(Setting)");
-            g_settingButton = ReadReferenceField(settingView, g_buttonField);
-            if (!settingView || !g_settingButton) {
-                LogError("Mod menu: the real Setting button is unavailable; entry not injected.");
-                return nullptr;
-            }
-            LogF("Mod menu: native Setting route button=%s.", ClassNameOf(g_settingButton));
 
             g_injectStep.store(4);
             const auto templateTransform = Call(g_getTransform, templateButton, {},
@@ -1842,9 +950,12 @@ namespace GakumasModManager {
             // recognise our own Button in Button.Press and skip the menu's
             // bookkeeping entirely.
             g_injectStep.store(7);
-            g_modButton = ReadReferenceField(clone, g_buttonField);
-            LogF("Mod menu: step 7 button=%s", g_modButton ? ClassNameOf(g_modButton) : "<null>");
-            if (!g_modButton) {
+            auto button = ReadReferenceField(clone, g_buttonField);
+            auto handle = button ? UnityResolve::Invoke<void*>("il2cpp_gchandle_new", button, false) : nullptr;
+            auto ownerHandle = UnityResolve::Invoke<void*>("il2cpp_gchandle_new", view, false);
+            if (!handle || !ownerHandle) {
+                if (handle) UnityResolve::Invoke<void>("il2cpp_gchandle_free", handle);
+                if (ownerHandle) UnityResolve::Invoke<void>("il2cpp_gchandle_free", ownerHandle);
                 if (const auto cloneObject = Call(g_getGameObject, clone, {}, "clone get_gameObject")) {
                     bool active = false;
                     Call(g_setActive, cloneObject, {&active}, "disable inert clone");
@@ -1854,7 +965,7 @@ namespace GakumasModManager {
                 return nullptr;
             }
 
-            g_injectedViews.insert(view);
+            g_entries.push_back({view, button, handle, ownerHandle});
             LogF("Mod menu: entry injected into %s.", ClassNameOf(view));
             return clone;
         }
@@ -1939,15 +1050,7 @@ namespace GakumasModManager {
             }
         }
 
-        bool HandleModToggle(void* campusButton) {
-            const auto binding = std::find_if(
-                g_toggleBindings.begin(),
-                g_toggleBindings.end(),
-                [campusButton](const auto& candidate) {
-                    return candidate.campusButton == campusButton;
-                });
-            if (binding == g_toggleBindings.end()) return false;
-
+        bool HandleModToggle(ModToggleBinding* binding) {
             const bool desired = !binding->enabled;
             RuntimeClient runtime;
             const auto result = runtime.Connect()
@@ -2004,21 +1107,7 @@ namespace GakumasModManager {
             return true;
         }
 
-        void ReconcileToggleVisuals() {
-            bool animate = false;
-            for (auto& binding : g_toggleBindings) {
-                if (!binding.visualRefreshPending) continue;
-                auto displayed = binding.displayedState;
-                Call(g_switchSetIsOn,
-                     binding.switchButton,
-                     {&displayed, &animate},
-                     "reconcile SwitchButton state after input");
-                binding.visualRefreshPending = false;
-                LogF("Mod menu: switch visual reconciled mod=%s enabled=%d.",
-                     binding.modId.c_str(),
-                     displayed);
-            }
-        }
+#include "ManagerScreen.inl"
 
         void UNITY_CALLING_CONVENTION SetEventHook(void* self, void* method) {
             // Clone while the menu is being initialised, then re-apply the label
@@ -2026,140 +1115,6 @@ namespace GakumasModManager {
             const auto injected = GuardedEnsureEntry(self);
             if (g_setEventOriginal) g_setEventOriginal(self, method);
             GuardedApplyLabel(injected);
-        }
-
-        void UNITY_CALLING_CONVENTION OnAfterInitializeHook(void* self, void* method) {
-            if (g_afterInitOriginal) g_afterInitOriginal(self, method);
-            LogF("Mod menu: OnAfterInitialize on %s.", ClassNameOf(self));
-        }
-
-        void UNITY_CALLING_CONVENTION SettingSetEventHook(void* self, void* method) {
-            if (g_settingSetEventOriginal) g_settingSetEventOriginal(self, method);
-            if (!g_modScreenPending.load()) return;
-            const auto tab = ReadReferenceField(self, g_settingTabField);
-            Log("Mod menu: SettingTopScreen.SetEvent reached for Mod management.");
-            if (GuardedComposeModScreen(tab)) {
-                g_modScreenPending.store(false);
-                Log("Mod menu: full-screen composition completed from SetEvent hook.");
-            }
-        }
-
-        void UNITY_CALLING_CONVENTION EventSystemUpdateHook(void* self, void* method) {
-            if (g_eventSystemUpdateOriginal) g_eventSystemUpdateOriginal(self, method);
-            ReconcileToggleVisuals();
-            PumpDeferredSelectionBarRefresh();
-            if (!g_modScreenPending.load()) return;
-
-            const auto frame = g_pendingPollFrames.fetch_add(1) + 1;
-            const auto tab = FindActiveSettingTab(g_activeModTab);
-            if (tab && GuardedComposeModScreen(tab)) {
-                g_modScreenPending.store(false);
-                LogF("Mod menu: full-screen composition completed from EventSystem poll after %u frames.",
-                     frame);
-                return;
-            }
-            if (frame == 300) {
-                Log("Mod menu: waiting for initialized Setting tab after 300 EventSystem frames.");
-            } else if (frame >= 1200) {
-                g_modScreenPending.store(false);
-                Log("Mod menu: Setting tab was not ready after 1200 frames; pending state cleared.");
-            }
-        }
-
-        // Campus does not use UnityEngine.UI.Button: menu entries hold a
-        // Campus.Common.CampusButton, and every click funnels through
-        // CampusButtonBase.OnClicked, which CampusButton does not override.
-        // Recognising ours by identity there needs no listener, no delegate and
-        // no cooperation from the menu.
-        void UNITY_CALLING_CONVENTION PressHook(void* self, void* method) {
-            if (self && HandleModToggle(self)) {
-                // Let the native button body run as well: the click sound and
-                // press animation live there, and the settings page plays them
-                // for its own switches.  The switch's own ON/OFF flip is undone
-                // at frame end by ReconcileToggleVisuals(), which already runs
-                // after the game's input processing.
-                if (g_pressOriginal) g_pressOriginal(self, method);
-                return;
-            }
-            if (self && self == g_settingButton && IsActiveModTabPresent()) {
-                Log("Mod menu: system Setting requested from the active Mod page.");
-                if (ReloadActiveModScreenAsSettings()) {
-                    const auto menuClosed = GuardedCloseCurrentMenu(method);
-                    LogF("Mod menu: active Mod page reloaded as system Setting; menuClosed=%d.",
-                         menuClosed);
-                    return;
-                }
-                // Keep the native Setting action as a compatibility fallback
-                // if a future build strips or renames ICampusScreen.Reload.
-                Log("Mod menu: in-place Setting reload unavailable; falling back to the native route.");
-            }
-            if (self && self == g_modButton) {
-                Log("Mod menu: entry pressed.");
-                if (IsActiveModTabPresent()) {
-                    const auto menuClosed = GuardedCloseCurrentMenu(method);
-                    LogF("Mod menu: current Mod management screen is already active; "
-                         "duplicate navigation consumed and menuClosed=%d.",
-                         menuClosed);
-                } else if (g_modScreenPending.load()) {
-                    Log("Mod menu: Mod management navigation is already pending; duplicate click consumed.");
-                } else if (!g_fullScreenReady.load()) {
-                    Log("Mod menu: full-screen controls are unavailable; entry retained but navigation was not attempted.");
-                } else if (const auto currentSettingTab = FindActiveSettingTab()) {
-                    // When the global menu is opened on top of system Setting,
-                    // reuse that initialized screen instead of pushing a second
-                    // SettingTopScreen onto the navigation stack.
-                    if (GuardedComposeModScreen(currentSettingTab)) {
-                        g_modScreenPending.store(false);
-                        g_pendingPollFrames.store(0);
-                        const auto menuClosed = GuardedCloseCurrentMenu(method);
-                        LogF("Mod menu: current system Setting page reused in place; menuClosed=%d.",
-                             menuClosed);
-                    } else {
-                        Log("Mod menu: current system Setting page could not be composed; navigation consumed to avoid stacking duplicate Setting pages.");
-                    }
-                } else if (g_menuPresenterInstance && g_setSelectedButtonType
-                           && g_outGameOnSelected) {
-                    std::int32_t settingType = 16;
-                    bool selectionWritten = false;
-                    Call(g_setSelectedButtonType,
-                         g_menuPresenterInstance,
-                         {&settingType},
-                         "MenuPresenter.set_SelectedButtonType(Setting)",
-                         &selectionWritten);
-                    if (!selectionWritten) {
-                        Log("Mod menu: Setting route selection could not be written.");
-                        return;
-                    }
-                    g_modScreenPending.store(true);
-                    g_pendingPollFrames.store(0);
-                    bool routeDispatched = false;
-                    Call(g_outGameOnSelected,
-                         g_menuPresenterInstance,
-                         {},
-                         "OutGameMenuPresenter.OnSelected(Setting)",
-                         &routeDispatched);
-                    if (!routeDispatched) {
-                        g_modScreenPending.store(false);
-                        Log("Mod menu: Setting route dispatch failed; pending state cleared.");
-                    } else {
-                        Log("Mod menu: Setting route dispatched through OutGameMenuPresenter.");
-                    }
-                } else {
-                    Log("Mod menu: presenter Setting route is unavailable; full-screen page was not opened.");
-                }
-                // The entry is cloned from ClearCache, so its template action is
-                // always consumed.
-                return;
-            }
-            if (g_pressOriginal) g_pressOriginal(self, method);
-        }
-
-        void UNITY_CALLING_CONVENTION FooterSetEventHook(void* self, void* method) {
-            if (g_footerSetEventOriginal) g_footerSetEventOriginal(self, method);
-            if (self && self != g_footerPresenter) {
-                g_footerPresenter = self;
-                LogF("Mod menu: out-game footer captured (%s).", ClassNameOf(self));
-            }
         }
 
         bool Install(UnityResolve::Method* target, void* detour, void** original, const char* label) {
@@ -2207,6 +1162,7 @@ namespace GakumasModManager {
             g_typeGetObject = reinterpret_cast<TypeGetObjectFn>(import("il2cpp_type_get_object"));
             g_objectUnbox = reinterpret_cast<ObjectUnboxFn>(import("il2cpp_object_unbox"));
             if (!g_objectGetClass || !g_classGetMethods || !g_methodGetName
+                || !g_methodGetParam || !g_typeGetName || !g_il2cppFree
                 || !g_methodGetParamCount || !g_runtimeInvoke || !g_classGetType
                 || !g_typeGetObject || !g_objectUnbox) {
                 LogError("Mod menu: required il2cpp exports are missing; entry disabled.");
@@ -2221,8 +1177,6 @@ namespace GakumasModManager {
             const auto ui = UnityResolve::Get("UnityEngine.UI.dll");
             const auto submodule = UnityResolve::Get("campus-submodule.Runtime.dll");
             g_menuPresenter = assembly ? assembly->Get("MenuPresenter", "Campus.Common") : nullptr;
-            const auto outGameMenuPresenter = assembly
-                ? assembly->Get("OutGameMenuPresenter", "Campus.OutGame") : nullptr;
             const auto menuView = assembly ? assembly->Get("MenuView", "Campus.Common") : nullptr;
             const auto buttonViewBase = assembly ? assembly->Get("MenuButtonViewBase", "Campus.Common") : nullptr;
             const auto buttonBase = submodule
@@ -2236,36 +1190,16 @@ namespace GakumasModManager {
                 return;
             }
 
-            const auto settingTopPresenter = assembly
-                ? assembly->Get("SettingTopScreenPresenter", "Campus.OutGame") : nullptr;
-            const auto settingTopView = assembly
-                ? assembly->Get("SettingTopScreenView", "Campus.OutGame") : nullptr;
-            const auto preferencePage = assembly
-                ? assembly->Get("PreferenceTabPage", "Campus.OutGame") : nullptr;
-            const auto preferenceView = assembly
-                ? assembly->Get("PreferenceTabView", "Campus.OutGame") : nullptr;
-            const auto outGameScreenView = assembly
-                ? assembly->Get("OutGameScreenViewBase", "Campus.OutGame") : nullptr;
-            // These shared UI controls are not guaranteed to remain in
-            // campus-submodule.Runtime.dll.  The current PC build places some
-            // of them in Assembly-CSharp.dll, so resolve by full managed name
-            // across the loaded images with the likely images tried first.
-            const auto campusSimpleTab = FindClassAcrossAssemblies(
-                "CampusSimpleTab", "Campus.Common.UI", {assembly, submodule});
-            const auto campusSimpleTabButton = FindClassAcrossAssemblies(
-                "CampusSimpleTabButton", "Campus.Common.UI", {assembly, submodule});
-            const auto switchButton = FindClassAcrossAssemblies(
-                "SwitchButton", "Campus.Common", {assembly, submodule});
-            const auto campusText = FindClassAcrossAssemblies(
-                "CampusText", "Campus.Common", {submodule, assembly});
-            const auto overlayTitle = FindClassAcrossAssemblies(
-                "OverlayTitleView", "Campus.Common", {assembly, submodule});
+            const auto tmp = UnityResolve::Get("Unity.TextMeshPro.dll");
+            const auto text = FindClassAcrossAssemblies("TMP_Text", "TMPro", {tmp});
+            if (!text) { LogError("Mod menu: TMP_Text unavailable."); return; }
+            g_tmpType = ManagedTypeOf(text);
+            g_getFont = FindMethodInClass(text->address, "get_font", 0);
+            g_setFont = FindMethodInClass(text->address, "set_font", 1);
+            g_setText = FindMethodInClass(text->address, "set_text", 1);
             const auto menuButtonIconSetting = assembly
                 ? assembly->Get("MenuButtonIconSetting", "Campus.Common") : nullptr;
             const auto image = ui ? ui->Get("Image", "UnityEngine.UI") : nullptr;
-            const auto scrollRect = ui ? ui->Get("ScrollRect", "UnityEngine.UI") : nullptr;
-            const auto layoutRebuilder = ui
-                ? ui->Get("LayoutRebuilder", "UnityEngine.UI") : nullptr;
             const auto eventSystem = ui
                 ? ui->Get("EventSystem", "UnityEngine.EventSystems") : nullptr;
             const auto rectTransform = core
@@ -2290,87 +1224,19 @@ namespace GakumasModManager {
             g_commonViewField = g_menuPresenter->Get<UnityResolve::Field>("_commonView");
             g_subButtonsField = menuView->Get<UnityResolve::Field>("_subButtons");
             g_buttonField = buttonViewBase->Get<UnityResolve::Field>("_button");
-            g_textField = buttonViewBase->Get<UnityResolve::Field>("_text");
             g_menuButtonIconField = buttonViewBase->Get<UnityResolve::Field>("_icon");
             g_menuButtonIconSettingField =
                 buttonViewBase->Get<UnityResolve::Field>("_setting");
-            g_menuCloseButtonField = menuView->Get<UnityResolve::Field>("_closeButton");
-            g_settingTabField = settingTopPresenter
-                ? settingTopPresenter->Get<UnityResolve::Field>("_tab") : nullptr;
-            g_preferencePageViewField = preferencePage
-                ? preferencePage->Get<UnityResolve::Field>("_view") : nullptr;
-            g_vsyncToggleField = preferenceView
-                ? preferenceView->Get<UnityResolve::Field>("_vsyncToggleButton") : nullptr;
-            g_switchInnerButtonField = switchButton
-                ? switchButton->Get<UnityResolve::Field>("_button") : nullptr;
-            g_overlayTitleViewField = outGameScreenView
-                ? outGameScreenView->Get<UnityResolve::Field>("_overlayTitleView") : nullptr;
             g_getSubButton = FindMethodInClass(menuView->address, "GetSubButton", 1);
-            g_getButton = FindMethodInClass(menuView->address, "GetButton", 1);
             g_setCustomText = FindMethodInClass(buttonViewBase->address, "SetCustomText", 1);
             g_menuIconSettingGetSprite = menuButtonIconSetting
                 ? FindMethodInClass(menuButtonIconSetting->address, "GetSprite", 1)
                 : nullptr;
             g_imageSetSprite = image
                 ? FindMethodInClass(image->address, "set_sprite", 1) : nullptr;
-            g_setSelectedButtonType = FindMethodInClass(
-                g_menuPresenter->address, "set_SelectedButtonType", 1);
-            g_outGameOnSelected = outGameMenuPresenter
-                ? FindMethodInClass(outGameMenuPresenter->address, "OnSelected", 0) : nullptr;
-            g_reloadSettingScreen = settingTopPresenter
-                ? FindMethodInClass(
-                    settingTopPresenter->address, "Campus.ICampusScreen.Reload", 0)
-                : nullptr;
-            if (!g_reloadSettingScreen && settingTopPresenter) {
-                g_reloadSettingScreen = FindMethodInClass(
-                    settingTopPresenter->address, "Reload", 0);
-            }
-            g_scrollGetContent = scrollRect
-                ? FindMethodInClass(scrollRect->address, "get_content", 0) : nullptr;
-            g_tabGetPage = campusSimpleTab
-                ? FindMethodInClass(campusSimpleTab->address, "GetPage", 1) : nullptr;
-            g_tabGetButton = campusSimpleTab
-                ? FindMethodInClass(campusSimpleTab->address, "GetButton", 1) : nullptr;
-            g_tabSetCanFlick = campusSimpleTab
-                ? FindMethodInClass(campusSimpleTab->address, "set_CanFlick", 1) : nullptr;
-            g_tabButtonSetText = campusSimpleTabButton
-                ? FindMethodInClass(campusSimpleTabButton->address, "SetText", 1) : nullptr;
-            const auto campusSimpleTabButtonGroup =
-                assembly->Get("CampusSimpleTabButtonGroup", "Campus.Common.UI");
-            g_tabButtonGroupType = ManagedTypeOf(campusSimpleTabButtonGroup);
-            g_tabGroupSetSelectIndex = campusSimpleTabButtonGroup
-                ? FindMethodInClass(
-                    campusSimpleTabButtonGroup->address,
-                    "SetSelectIndex",
-                    1)
-                : nullptr;
-            g_tabGroupGetSelectedBarRect = campusSimpleTabButtonGroup
-                ? FindMethodInClass(
-                    campusSimpleTabButtonGroup->address,
-                    "get_SelectedBarRect",
-                    0)
-                : nullptr;
-            g_tabButtonSetForceWidth = campusSimpleTabButton
-                ? FindMethodInClass(campusSimpleTabButton->address, "SetForceWidth", 1) : nullptr;
-            g_switchSetIsOn = switchButton
-                ? FindMethodInClass(switchButton->address, "SetIsOn", 2) : nullptr;
-            g_switchSetDisabled = switchButton
-                ? FindMethodInClass(switchButton->address, "SetDisabled", 1) : nullptr;
-            g_campusTextSetText = campusText
-                ? FindMethodInClass(campusText->address, "set_text", 1) : nullptr;
-            g_campusTextSetLocalizeKey = campusText
-                ? FindMethodInClass(campusText->address, "set_LocalizeKey", 1) : nullptr;
-            g_overlayTitleSetTitle = overlayTitle
-                ? FindMethodInClass(overlayTitle->address, "SetTitle", 1) : nullptr;
-            g_forceRebuildLayout = layoutRebuilder
-                ? FindMethodInClass(layoutRebuilder->address, "ForceRebuildLayoutImmediate", 1)
-                : nullptr;
             g_resourcesFindObjectsOfTypeAll = resources
                 ? FindNonGenericMethodInClass(
                     resources->address, "FindObjectsOfTypeAll", 1)
-                : nullptr;
-            g_rectGetAnchoredPosition = rectTransform
-                ? FindMethodInClass(rectTransform->address, "get_anchoredPosition", 0)
                 : nullptr;
             g_rectSetAnchoredPosition = rectTransform
                 ? FindMethodInClass(rectTransform->address, "set_anchoredPosition", 1)
@@ -2380,9 +1246,6 @@ namespace GakumasModManager {
                 : nullptr;
             g_rectSetSizeDelta = rectTransform
                 ? FindMethodInClass(rectTransform->address, "set_sizeDelta", 1)
-                : nullptr;
-            g_rectGetPivot = rectTransform
-                ? FindMethodInClass(rectTransform->address, "get_pivot", 0)
                 : nullptr;
             g_rectSetPivot = rectTransform
                 ? FindMethodInClass(rectTransform->address, "set_pivot", 1)
@@ -2440,12 +1303,6 @@ namespace GakumasModManager {
                 ? FindMethodInClass(
                     commonCostumeThumbnail->address, "SetGestureEnabled", 1)
                 : nullptr;
-            g_settingScreenViewType = ManagedTypeOf(settingTopView);
-            g_settingScreenPresenterType = ManagedTypeOf(settingTopPresenter);
-            g_scrollRectType = ManagedTypeOf(scrollRect);
-            g_campusTextType = ManagedTypeOf(campusText);
-            g_switchButtonType = ManagedTypeOf(switchButton);
-            g_campusSimpleTabType = ManagedTypeOf(campusSimpleTab);
             g_commonCostumeThumbnailType = ManagedTypeOf(commonCostumeThumbnail);
             if (core) {
                 const auto objectClass = core->Get("Object");
@@ -2454,15 +1311,16 @@ namespace GakumasModManager {
                 const auto gameObjectClass = core->Get("GameObject");
                 g_cloneWithParent = objectClass
                     ? FindMethodInClass(objectClass->address, "Internal_CloneSingleWithParent", 3) : nullptr;
-                g_findObjectsOfTypeByType = objectClass
-                    ? FindNonGenericMethodInClass(objectClass->address, "FindObjectsOfType", 1)
-                    : nullptr;
+                if (!objectClass || !transformClass || !gameObjectClass) return;
+                g_cloneRoot = FindMethodInClass(objectClass->address, "Internal_CloneSingle", 1);
+                g_destroy = FindMethodInClass(objectClass->address, "Destroy", 1);
+                g_alive = FindMethodInClass(objectClass->address, "IsNativeObjectAlive", 1);
+                g_find = FindMethodInClass(transformClass->address, "Find", 1);
+                g_activeSelf = FindMethodInClass(gameObjectClass->address, "get_activeSelf", 0);
                 g_getTransform = componentClass
                     ? FindMethodInClass(componentClass->address, "get_transform", 0) : nullptr;
                 g_getGameObject = componentClass
                     ? FindMethodInClass(componentClass->address, "get_gameObject", 0) : nullptr;
-                g_getUnityObjectName = objectClass
-                    ? FindMethodInClass(objectClass->address, "get_name", 0) : nullptr;
                 g_gameObjectGetTransform = gameObjectClass
                     ? FindMethodInClass(gameObjectClass->address, "get_transform", 0) : nullptr;
                 g_gameObjectGetActiveInHierarchy = gameObjectClass
@@ -2478,188 +1336,39 @@ namespace GakumasModManager {
                     : nullptr;
                 g_getParent = transformClass
                     ? FindMethodInClass(transformClass->address, "get_parent", 0) : nullptr;
-                g_getChildCount = transformClass
-                    ? FindMethodInClass(transformClass->address, "get_childCount", 0) : nullptr;
-                g_getChild = transformClass
-                    ? FindMethodInClass(transformClass->address, "GetChild", 1) : nullptr;
-                g_setAsLastSibling = transformClass
-                    ? FindMethodInClass(transformClass->address, "SetAsLastSibling", 0) : nullptr;
                 g_setActive = gameObjectClass
                     ? FindMethodInClass(gameObjectClass->address, "SetActive", 1) : nullptr;
             }
-            LogF("Mod menu: resolved commonView=%d subButtons=%d button=%d text=%d "
-                  "getButton=%d getSubButton=%d customText=%d clone=%d transform=%d "
-                  "gameObject=%d setActive=%d sibling=%d",
-                  g_commonViewField != nullptr, g_subButtonsField != nullptr,
-                  g_buttonField != nullptr, g_textField != nullptr,
-                  g_getButton != nullptr,
-                  g_getSubButton != nullptr,
-                  g_setCustomText != nullptr,
-                  g_cloneWithParent != nullptr,
-                  g_getTransform != nullptr,
-                  g_getGameObject != nullptr,
-                  g_setActive != nullptr,
-                  g_setAsLastSibling != nullptr);
-            LogF("Mod menu: field offsets commonView=0x%X subButtons=0x%X button=0x%X text=0x%X",
-                  static_cast<unsigned>(g_commonViewField ? g_commonViewField->offset : -1),
-                  static_cast<unsigned>(g_subButtonsField ? g_subButtonsField->offset : -1),
-                  static_cast<unsigned>(g_buttonField ? g_buttonField->offset : -1),
-                  static_cast<unsigned>(g_textField ? g_textField->offset : -1));
-            LogF("Mod menu: entry icon symbols icon=0x%X setting=0x%X getSprite=%d setSprite=%d.",
-                  static_cast<unsigned>(
-                      g_menuButtonIconField ? g_menuButtonIconField->offset : -1),
-                  static_cast<unsigned>(
-                      g_menuButtonIconSettingField
-                          ? g_menuButtonIconSettingField->offset : -1),
-                  g_menuIconSettingGetSprite != nullptr,
-                  g_imageSetSprite != nullptr);
-            LogF("Mod menu: native Setting route presenter=%d setSelected=%d onSelected=%d "
-                 "closeButton=%d reload=%d presenterType=%d.",
-                  outGameMenuPresenter != nullptr,
-                  g_setSelectedButtonType != nullptr,
-                  g_outGameOnSelected != nullptr,
-                  g_menuCloseButtonField != nullptr,
-                  g_reloadSettingScreen != nullptr,
-                  g_settingScreenPresenterType != nullptr);
-            LogF("Mod menu: game target symbols masters=%d/%d lists=%d/%d "
-                 "records=%d/%d/%d thumbnails=%d/%d/%d resources=%d.",
-                 // thumbnails: Set+IsShowDetailEnabled / SetGestureEnabled /
-                 // CostumeThumbnailView type -- costume and hair share all three.
-                 g_masterManagerGetCostumeMaster != nullptr,
-                 g_masterManagerGetCostumeHeadMaster != nullptr,
-                 g_costumeMasterGetAll != nullptr,
-                 g_costumeHeadMasterGetAll != nullptr,
-                 g_costumeGetName != nullptr,
-                 g_costumeHeadGetName != nullptr,
-                 g_characterGetName != nullptr,
-                 g_commonCostumeThumbnailSet != nullptr
-                     && g_costumeThumbnailSetShowDetail != nullptr,
-                 g_thumbnailSetGestureEnabled != nullptr,
-                 g_commonCostumeThumbnailType != nullptr,
-                 g_resourcesFindObjectsOfTypeAll != nullptr);
-            LogF("Mod menu: full-screen symbols fields=%d/%d/%d/%d/%d "
-                 "types=%d/%d/%d/%d/%d methods=%d/%d/%d/%d/%d/%d/%d/%d/%d/%d/%d/%d.",
-                 g_settingTabField != nullptr,
-                 g_preferencePageViewField != nullptr,
-                 g_vsyncToggleField != nullptr,
-                 g_switchInnerButtonField != nullptr,
-                 g_overlayTitleViewField != nullptr,
-                 g_settingScreenViewType != nullptr,
-                 g_scrollRectType != nullptr,
-                 g_campusTextType != nullptr,
-                 g_switchButtonType != nullptr,
-                 g_campusSimpleTabType != nullptr,
-                 g_getComponentByType != nullptr,
-                 g_getComponentsInChildrenByType != nullptr,
-                 g_findObjectsOfTypeByType != nullptr,
-                 g_getChildCount != nullptr,
-                 g_getChild != nullptr,
-                 g_scrollGetContent != nullptr,
-                 g_tabGetPage != nullptr,
-                 g_tabGetButton != nullptr,
-                 g_tabSetCanFlick != nullptr,
-                 g_tabButtonSetText != nullptr,
-                 g_switchSetIsOn != nullptr,
-                 g_campusTextSetText != nullptr);
-
-            const bool entrySymbolsReady = g_commonViewField && g_commonViewField->offset >= 0
-                && g_subButtonsField && g_subButtonsField->offset >= 0
-                && g_buttonField && g_buttonField->offset >= 0
-                && g_getButton && g_getSubButton && g_setCustomText && g_cloneWithParent
-                && g_getTransform && g_getParent && g_getGameObject && g_setActive;
-            if (!entrySymbolsReady) {
-                Log("Mod menu: required entry symbols are incomplete; entry hooks not installed.");
+            if (!g_commonViewField || !g_subButtonsField || !g_buttonField || !g_tmpType || !eventSystem) {
+                LogError("Mod menu: missing menu or UI components.");
                 return;
             }
-
-            const bool fullScreenSymbolsReady = settingTopPresenter && settingTopView
-                && preferencePage && preferenceView && outGameScreenView
-                && outGameMenuPresenter && g_setSelectedButtonType && g_outGameOnSelected
-                && campusSimpleTab && campusSimpleTabButton && switchButton
-                && campusText && overlayTitle && scrollRect && layoutRebuilder && eventSystem
-                && g_settingTabField && g_settingTabField->offset >= 0
-                && g_preferencePageViewField && g_preferencePageViewField->offset >= 0
-                && g_vsyncToggleField && g_vsyncToggleField->offset >= 0
-                && g_switchInnerButtonField && g_switchInnerButtonField->offset >= 0
-                && g_overlayTitleViewField && g_overlayTitleViewField->offset >= 0
-                && g_gameObjectGetTransform && g_setAsLastSibling
-                && g_getComponentsInChildrenByType && g_findObjectsOfTypeByType
-                && g_getChildCount && g_getChild && g_scrollGetContent
-                && g_tabGetPage && g_tabGetButton && g_tabSetCanFlick
-                && g_tabButtonSetText && g_tabButtonSetForceWidth
-                && g_switchSetIsOn && g_switchSetDisabled && g_campusTextSetText
-                && g_campusTextSetLocalizeKey
-                && g_overlayTitleSetTitle && g_forceRebuildLayout
-                && g_rectGetAnchoredPosition && g_rectSetAnchoredPosition
-                && g_rectGetSizeDelta && g_rectSetSizeDelta
-                && g_rectGetPivot && g_rectSetPivot
-                && g_rectSetAnchorMin && g_rectSetAnchorMax
-                && g_settingScreenViewType && g_scrollRectType
-                && g_campusTextType && g_switchButtonType && g_campusSimpleTabType;
+            for (auto method : {g_getSubButton, g_setCustomText, g_cloneWithParent, g_getTransform,
+                    g_getParent, g_getGameObject, g_setActive, g_getComponentByType, g_getComponentsInChildrenByType,
+                    g_gameObjectGetTransform, g_gameObjectGetActiveInHierarchy, g_activeSelf, g_find, g_cloneRoot,
+                    g_destroy, g_alive, g_getFont, g_setFont, g_setText, g_rectGetSizeDelta,
+                    g_rectSetSizeDelta, g_rectSetAnchoredPosition}) {
+                if (!CompiledBodyOf(method)) {
+                    LogError("Mod menu: required UI method missing or stripped. Entry disabled.");
+                    return;
+                }
+            }
 
             const auto initStatus = MH_Initialize();
             if (initStatus != MH_OK && initStatus != MH_ERROR_ALREADY_INITIALIZED) {
                 Log("Mod menu: MinHook initialization failed.");
                 return;
             }
-
-            // Install the click route before publishing the cloned entry.  The
-            // full-screen hook is optional; failure there must not remove the
-            // entry from the home menu again.
-            const bool pressInstalled = Install(
-                buttonBase->Get<UnityResolve::Method>("OnClicked"),
-                reinterpret_cast<void*>(&PressHook),
-                reinterpret_cast<void**>(&g_pressOriginal),
-                "CampusButtonBase.OnClicked");
-            const auto footerPresenterClass =
-                assembly->Get("OutGameFooterPresenter", "Campus.OutGame");
-            g_closeGlobalMenu = footerPresenterClass
-                ? FindMethodInClass(footerPresenterClass->address, "CloseGlobalMenu", 0)
-                : nullptr;
-            const bool footerHookInstalled = Install(
-                footerPresenterClass
-                    ? footerPresenterClass->Get<UnityResolve::Method>("SetEvent")
-                    : nullptr,
-                reinterpret_cast<void*>(&FooterSetEventHook),
-                reinterpret_cast<void**>(&g_footerSetEventOriginal),
-                "OutGameFooterPresenter.SetEvent");
-            LogF("Mod menu: footer close route hook=%d closeGlobalMenu=%d.",
-                 footerHookInstalled, g_closeGlobalMenu != nullptr);
-
-            bool settingHookInstalled = false;
-            bool eventPollHookInstalled = false;
-            if (fullScreenSymbolsReady) {
-                settingHookInstalled = Install(
-                    settingTopPresenter->Get<UnityResolve::Method>("SetEvent"),
-                    reinterpret_cast<void*>(&SettingSetEventHook),
-                    reinterpret_cast<void**>(&g_settingSetEventOriginal),
-                    "SettingTopScreenPresenter.SetEvent");
-                eventPollHookInstalled = Install(
-                    eventSystem->Get<UnityResolve::Method>("Update"),
+            if (!Install(eventSystem->Get<UnityResolve::Method>("Update"),
                     reinterpret_cast<void*>(&EventSystemUpdateHook),
-                    reinterpret_cast<void**>(&g_eventSystemUpdateOriginal),
-                    "EventSystem.Update");
-            } else {
-                Log("Mod menu: full-screen symbols are incomplete; entry will remain visible in diagnostic fallback mode.");
-            }
-            // SetEvent is retained as a fast path, but the current PC build can
-            // inline it completely.  Only advertise a working full-screen route
-            // when the guaranteed main-thread EventSystem poll hook is present.
-            g_fullScreenReady.store(eventPollHookInstalled);
-
-            const bool entryInstalled = Install(
-                g_menuPresenter->Get<UnityResolve::Method>("SetEvent"),
-                reinterpret_cast<void*>(&SetEventHook),
-                reinterpret_cast<void**>(&g_setEventOriginal),
-                "MenuPresenter.SetEvent");
-            Install(g_menuPresenter->Get<UnityResolve::Method>("OnAfterInitialize"),
-                    reinterpret_cast<void*>(&OnAfterInitializeHook),
-                    reinterpret_cast<void**>(&g_afterInitOriginal),
-                    "MenuPresenter.OnAfterInitialize");
-            LogF("Mod menu: entry hooks installed=%d/%d fullScreenReady=%d "
-                 "compositionHooks=%d/%d; open the home menu.",
-                 entryInstalled, pressInstalled, g_fullScreenReady.load(),
-                 settingHookInstalled, eventPollHookInstalled);
+                    reinterpret_cast<void**>(&g_eventSystemUpdateOriginal), "EventSystem.Update")) return;
+            if (!Install(buttonBase->Get<UnityResolve::Method>("OnClicked"),
+                    reinterpret_cast<void*>(&PressHook),
+                    reinterpret_cast<void**>(&g_pressOriginal), "CampusButtonBase.OnClicked")) return;
+            if (Install(g_menuPresenter->Get<UnityResolve::Method>("SetEvent"),
+                    reinterpret_cast<void*>(&SetEventHook),
+                    reinterpret_cast<void**>(&g_setEventOriginal), "MenuPresenter.SetEvent"))
+                Log("Mod menu: independent RC5 UI installed.");
         }
     }
 

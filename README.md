@@ -27,6 +27,7 @@
 └─ gakumas-mod\
    ├─ config.json
    ├─ gmi_shaders.bundle
+   ├─ gmi_manager.bundle
    └─ mods\
 ```
 
@@ -43,6 +44,8 @@
 ```
 
 启动游戏后，从主页菜单进入「MOD 管理」，即可启用或停用已经识别的 Mod。
+
+RC5 的管理页面使用自己的 Canvas、滚动列表和服装、发型两个分页。升级时请同时更新 DLL 和两个 bundle。点右上角「返回」关闭页面。排查界面问题可查看 `gakumas-mod\mod-manager.log`，详见 [管理器说明](manager/README.md)。
 
 ## 配置
 
