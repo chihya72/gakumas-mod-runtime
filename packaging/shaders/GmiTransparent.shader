@@ -50,6 +50,11 @@ Shader "Gmi/Transparent"
         // 场景染色（只作用于两条 baked 通路）。默认全开，作者可在 mod JSON 里关掉或调曝光。
         _GmiSceneTint ("Scene light tint", Range(0,1)) = 1
         _GmiExposure ("Baked exposure", Range(0,2)) = 1
+        [HideInInspector] _GmiActorRamp ("Current actor ramp", 2D) = "white" {}
+        [HideInInspector] _GmiActorRampReady ("Actor ramp bound", Float) = 0
+        [HideInInspector] _GmiRampAdd ("Additional actor ramp", 2D) = "black" {}
+        [HideInInspector] _GmiRampAddReady ("Additional ramp bound", Float) = 0
+        [HideInInspector] _GmiActorIndex ("Actor light index", Float) = 0
         _GmiToonThreshold ("Vanilla toon threshold", Range(0,1)) = 0.3
         _GmiToonFloor ("Vanilla toon floor", Range(0,1)) = 0.745
     }
@@ -91,9 +96,16 @@ Shader "Gmi/Transparent"
         float4 _MainLightPosition;
         half4 _MainLightColor;
 
-        struct appdata { float4 vertex : POSITION; float3 normal : NORMAL; float2 uv : TEXCOORD0; };
+        struct appdata { float4 vertex : POSITION; float3 normal : NORMAL; float2 uv : TEXCOORD0;
+                         float4 tangent : TANGENT; float4 packed : COLOR; };
         struct v2f { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; float3 worldNormal : TEXCOORD1;
-                     float3 worldPos : TEXCOORD2; };
+                     float3 worldPos : TEXCOORD2; float2 controls : TEXCOORD3; };
+
+        float2 GmiControls(float4 packed)
+        {
+            float4 bytes = round(saturate(packed)*255);
+            return float2(fmod(bytes.g,16),floor(bytes.a/16))/15;
+        }
 
         v2f vertCommon(appdata v)
         {
@@ -102,6 +114,7 @@ Shader "Gmi/Transparent"
             o.uv = TRANSFORM_TEX(v.uv, _BaseMap);
             o.worldNormal = UnityObjectToWorldNormal(v.normal);
             o.worldPos = mul(unity_ObjectToWorld, v.vertex).xyz;
+            o.controls = GmiControls(v.packed);
             return o;
         }
 
@@ -113,7 +126,7 @@ Shader "Gmi/Transparent"
         // Actor cloth lighting prototype, based on body PS f872756c910a6eb7.
         // The previous luminance-normalized light tint missed scene shadow color.
         // Global names are present in PC metadata; their register mapping still
-        // needs a live capture comparison. No SH, shadow-map or specular parity yet.
+        // needs a live capture comparison. Only use optional textures when bound.
         // Campus.Rendering.Shaders.ShaderVariablesActorLighting, exact 528-byte
         // layout from ActorCBuffer.cs metadata, confirmed against native PS cb2.
         // URP _AdditionalLights* is a DIFFERENT light list (185607 capture).
@@ -133,7 +146,31 @@ Shader "Gmi/Transparent"
         float4 _MatCapLightColor, _ShadeAdditiveColor;
         sampler2D _GmiActorRamp;
         float _GmiActorRampReady;
+        sampler2D _GmiRampAdd;
+        float _GmiRampAddReady;
+        samplerCUBE _VLSpecCube;
+        float4 _VLSpecColor;
         float4x4 _GmiLightingView;
+        float4 _MatCapRimColor, _MatCapRimLight;
+        float4x4 _WorldToActorShadow;
+        float4 _ActorShadowParams, _ActorShadowmapSize;
+        UNITY_DECLARE_SHADOWMAP(_ActorShadowmapTexture);
+
+        float GmiShadow(float3 world)
+        {
+            if (_ActorShadowParams.x <= 0 || _ActorShadowmapSize.z <= 1) return 1;
+            float4 h = mul(_WorldToActorShadow,float4(world,1));
+            if (abs(h.w)<1e-6) return 1;
+            float3 p = h.xyz/h.w;
+            if (any(p<=0) || any(p>=1)) return 1;
+            float2 stepUV = .5*_ActorShadowmapSize.xy;
+            float sum = 0;
+            [unroll] for (int j=0;j<4;++j) {
+                float2 offset = float2((j&1)?1:-1,(j&2)?1:-1)*stepUV;
+                sum += UNITY_SAMPLE_SHADOW(_ActorShadowmapTexture,float3(p.xy+offset,p.z));
+            }
+            return lerp(1,sum*.25,saturate(_ActorShadowParams.x));
+        }
 
         float3 GmiActorAdditionalLight(float3 worldPos, float3 n)
         {
@@ -165,7 +202,7 @@ Shader "Gmi/Transparent"
 
         // Shared by main and mirror. Preserve actual HDR intensity and alpha;
         // do not normalize the stage light into an arbitrary tint.
-        float3 GmiActorCloth(float2 uv, float3 worldPos, float3 normal, float3 viewNormal)
+        float3 GmiActorCloth(float2 uv, float3 worldPos, float3 normal, float3 viewNormal,float2 controls)
         {
             float3 base = tex2D(_BaseMap, uv).rgb * _BaseColor.rgb;
             float4 def = tex2D(_DefMap, uv);
@@ -173,6 +210,12 @@ Shader "Gmi/Transparent"
             float3 lightNormal = _MatCapMainLight.w > 0.5 ? normal : viewNormal;
             float rampU = saturate(dot(lightNormal, _MatCapMainLight.xyz) * 0.5 + 0.5
                 - 0.5 * (_MatCapParam.x - (def.r * 2 - 1)));
+            // The optional additive ramp uses the G low nibble, independently of
+            // the primary ramp. Its non-reflective part affects both shade paths.
+            float4 extra = tex2D(_GmiRampAdd,float2(rampU,controls.x))*_GmiRampAddReady;
+            base += extra.rgb*(1-extra.a);
+            shade.rgb += extra.rgb*(1-extra.a);
+            rampU = min(rampU,GmiShadow(worldPos));
             float4 ramp = tex2D(_GmiActorRamp, float2(rampU, 0));
             if (_GmiActorRampReady < 0.5) ramp = float4(1,1,1,1-rampU);
             // Body PS: lerp(base, shade * sceneShadow, sceneWeight * ramp.a),
@@ -183,11 +226,19 @@ Shader "Gmi/Transparent"
             float3 color = lerp(shaded, base * lerp(1.0, rampTint, weight), shade.a);
             color = color * (_MatCapLightColor.rgb + GmiActorAdditionalLight(worldPos, normal))
                 + _ShadeAdditiveColor.rgb * ramp.a;
-            return lerp(base, color, _GmiSceneTint) * _GmiExposure;
+            float facing = 1-saturate(abs(viewNormal.z));
+            color += _MatCapRimColor.rgb*controls.y*facing*facing*saturate(dot(normal,_MatCapRimLight.xyz));
+            if (def.a>0 && dot(_VLSpecColor.rgb,_VLSpecColor.rgb)>1e-6) {
+                float3 view = normalize(_WorldSpaceCameraPos-worldPos);
+                float3 reflection = reflect(-view,normal);
+                float3 spec = texCUBElod(_VLSpecCube,float4(reflection,(1-def.g)*6)).rgb;
+                float3 tint = lerp(float3(.04,.04,.04),base,def.b);
+                color += spec*_VLSpecColor.rgb*tint*def.a*lerp(1,extra.rgb,extra.a);
+            }
+            return lerp(base, color, _GmiSceneTint * _ToonStrength) * _GmiExposure;
         }
 
-        // 顶点色故意不采样：mod 网格的 COLOR 是描边参数（布料预设 (0,0,255,0)），
-        // 乘进来会把飘带染蓝并把 alpha 干掉。
+        // Decode packed controls separately. Never multiply cloth albedo by COLOR.
         fixed4 ShadeToon(v2f i, fixed facing)
         {
             fixed4 base = tex2D(_BaseMap, i.uv) * _BaseColor;
@@ -210,6 +261,10 @@ Shader "Gmi/Transparent"
             col = lerp(base.rgb, col, _ToonStrength);
             col *= lerp(1.0, 1.0 - packed.a, _AoStrength);
             col *= lightColor;
+            if (_GmiActorRampReady>.5 && dot(_MatCapLightColor.rgb,_MatCapLightColor.rgb)>1e-6) {
+                float3 viewN = normalize(mul((float3x3)UNITY_MATRIX_V,n));
+                col = GmiActorCloth(i.uv,i.worldPos,n,viewN,i.controls);
+            }
             return fixed4(col, SampleAlpha(i.uv));
         }
         ENDCG
@@ -250,6 +305,7 @@ Shader "Gmi/Transparent"
             Cull [_Cull]
 
             CGPROGRAM
+            #pragma target 3.5
             #pragma vertex vertA
             #pragma fragment fragA
             v2f vertA(appdata v) { return vertCommon(v); }
@@ -274,6 +330,7 @@ Shader "Gmi/Transparent"
             Cull [_Cull]
 
             CGPROGRAM
+            #pragma target 3.5
             #pragma vertex vertF
             #pragma fragment fragF
             v2f vertF(appdata v) { return vertCommon(v); }
@@ -305,6 +362,7 @@ Shader "Gmi/Transparent"
             Cull [_Cull]
 
             CGPROGRAM
+            #pragma target 3.5
             #pragma vertex vertGT
             #pragma fragment fragGT
             v2f vertGT(appdata v) { return vertCommon(v); }
@@ -396,14 +454,19 @@ Shader "Gmi/Transparent"
                 float eyeDepth : TEXCOORD1;
                 float3 normal : TEXCOORD2;
                 float3 worldPos : TEXCOORD3;
+                float2 controls : TEXCOORD4;
             };
             bakedVaryings vertBaked(appdata v) {
                 bakedVaryings o;
                 o.position = mul(_GmiMVP, v.vertex);
                 o.eyeDepth = -mul(_GmiMV, v.vertex).z;
                 o.uv = TRANSFORM_TEX(v.uv, _BaseMap);
-                // The hmsz prototype uses uniform object scale.
-                o.normal = normalize(mul((float3x3)_GmiModel, v.normal));
+                float3 a = mul((float3x3)_GmiModel,float3(1,0,0));
+                float3 b = mul((float3x3)_GmiModel,float3(0,1,0));
+                float3 c = mul((float3x3)_GmiModel,float3(0,0,1));
+                o.normal = normalize(cross(b,c)*v.normal.x+cross(c,a)*v.normal.y+cross(a,b)*v.normal.z)
+                    * (dot(a,cross(b,c))<0 ? -1 : 1);
+                o.controls = GmiControls(v.packed);
                 o.worldPos = mul(_GmiModel, v.vertex).xyz;
                 return o;
             }
@@ -427,7 +490,7 @@ Shader "Gmi/Transparent"
                 }
                 float3 normal = normalize(i.normal) * (facing >= 0 ? 1 : -1);
                 float3 color = GmiActorCloth(i.uv, i.worldPos, normal,
-                    normalize(mul((float3x3)_GmiLightingView, normal)));
+                    normalize(mul((float3x3)_GmiLightingView, normal)),i.controls);
                 return float4(color * alpha, alpha);
             }
             ENDCG
@@ -456,8 +519,107 @@ Shader "Gmi/Transparent"
                 clip(alpha - _Cutoff);
                 float3 normal = normalize(i.worldNormal) * (facing >= 0 ? 1 : -1);
                 float3 color = GmiActorCloth(i.uv, i.worldPos, normal,
-                    normalize(mul((float3x3)UNITY_MATRIX_V, normal)));
+                    normalize(mul((float3x3)UNITY_MATRIX_V, normal)),i.controls);
                 return float4(color * alpha, alpha);
+            }
+            ENDCG
+        }
+
+        // Masks are evaluated independently of the color blend pass. Only
+        // depth-owning sections participate, never the extra post-DOF overlay.
+        Pass
+        {
+            Name "GmiShadowCaster"
+            Tags { "LightMode" = "ShadowCaster" }
+            Cull [_Cull]
+            ZWrite On
+            ColorMask 0
+            CGPROGRAM
+            #pragma target 3.5
+            #pragma vertex shadowVert
+            #pragma fragment shadowFrag
+            v2f shadowVert(appdata v) {
+                v2f o = vertCommon(v);
+                o.pos = UnityApplyLinearShadowBias(UnityClipSpaceShadowCasterPos(v.vertex,v.normal));
+                return o;
+            }
+            float4 shadowFrag(v2f i) : SV_Target {
+                clip(_DepthClaimEnable-.5);
+                float alpha = SampleAlpha(i.uv);
+                clip(alpha-_DepthCutoff);
+                clip(alpha-frac(52.982*frac(dot(floor(i.pos.xy),float2(.06711,.00584)))));
+                return 0;
+            }
+            ENDCG
+        }
+
+        Pass
+        {
+            Name "GmiOutline"
+            Tags { "LightMode" = "VLTransparentOutline" }
+            Cull Front
+            ZWrite Off
+            Blend SrcAlpha OneMinusSrcAlpha
+            CGPROGRAM
+            #pragma target 3.5
+            #pragma vertex outlineVert
+            #pragma fragment outlineFrag
+            float4 _OutlineParam, _MultiplyOutlineColor;
+            struct inkVary { float4 pos:SV_POSITION; float2 uv:TEXCOORD0; float4 ink:TEXCOORD1; };
+            inkVary outlineVert(appdata v) {
+                inkVary o;
+                float3 bytes = round(v.packed.rgb*255);
+                float3 high = floor(bytes/16);
+                float3 low = bytes-high*16;
+                float d = distance(_WorldSpaceCameraPos,mul(unity_ObjectToWorld,v.vertex).xyz);
+                float width = lerp(_OutlineParam.x,_OutlineParam.y,saturate(d*_OutlineParam.z*_OutlineParam.w));
+                v.vertex.xyz += v.tangent.xyz * width * (.01/15) * low.b;
+                o.pos = UnityObjectToClipPos(v.vertex);
+                o.pos.z -= high.b*.00006666667;
+                o.uv = TRANSFORM_TEX(v.uv,_BaseMap);
+                o.ink = float4(float3(high.r,low.r,high.g)/15,low.b);
+                return o;
+            }
+            float4 outlineFrag(inkVary i) : SV_Target {
+                clip(_ActorTransparentEnable-.5);
+                clip(i.ink.a-.001);
+                float alpha=SampleAlpha(i.uv);
+                clip(alpha-_Cutoff);
+                return float4(i.ink.rgb*_MultiplyOutlineColor.rgb,alpha);
+            }
+            ENDCG
+        }
+
+        Pass
+        {
+            Name "GmiVelocity"
+            Tags { "LightMode" = "MotionVectors" }
+            ColorMask RG
+            ZWrite Off
+            ZTest LEqual
+            Cull [_Cull]
+            CGPROGRAM
+            #pragma target 3.5
+            #pragma vertex velocityVert
+            #pragma fragment velocityFrag
+            float4x4 _NonJitteredViewProjMatrix, _PrevViewProjMatrix, unity_MatrixPreviousM;
+            float4 unity_MotionVectorsParams;
+            struct velocityVary { float4 pos:SV_POSITION; float2 uv:TEXCOORD0;
+                                  float4 now:TEXCOORD1; float4 prev:TEXCOORD2; };
+            velocityVary velocityVert(appdata v,float3 oldPosition:TEXCOORD4) {
+                velocityVary o;
+                o.pos=UnityObjectToClipPos(v.vertex);
+                o.uv=TRANSFORM_TEX(v.uv,_BaseMap);
+                o.now=mul(_NonJitteredViewProjMatrix,mul(unity_ObjectToWorld,v.vertex));
+                float4 old=unity_MotionVectorsParams.x>.5 ? float4(oldPosition,1) : v.vertex;
+                o.prev=mul(_PrevViewProjMatrix,mul(unity_MatrixPreviousM,old));
+                return o;
+            }
+            float4 velocityFrag(velocityVary i):SV_Target {
+                clip(_DepthClaimEnable-.5);
+                clip(SampleAlpha(i.uv)-_DepthCutoff);
+                clip(min(i.now.w,i.prev.w)-.0001);
+                return float4((i.now.xy/i.now.w-i.prev.xy/i.prev.w)*float2(.5,-.5),0,0);
             }
             ENDCG
         }

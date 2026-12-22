@@ -1,6 +1,8 @@
 #include "ModRuntimeApi.h"
 #include "ModRuntimeCatalog.hpp"
 #include "DriverPrecheck.hpp"
+#include "ReapplyState.hpp"
+#include "BodyRamp.hpp"
 #include "ModPaths.hpp"
 
 #include "nlohmann/json.hpp"
@@ -105,6 +107,48 @@ static void DriverPrecheckSmoke() {
 
 
 int main() {
+    static_assert(GmiBodyRamp::choose(1,0,2,3)==1);
+    static_assert(GmiBodyRamp::choose(0,0,2,3)==2);
+    static_assert(GmiBodyRamp::choose(0,0,0,3)==3);
+    static_assert(GmiBodyRamp::choose(3,3,0,4)==4);
+    static_assert(GmiBodyRamp::choose(3,3,2,4)==2);
+    static_assert(GmiBodyRamp::choose(0,0,0,0)==0);
+    static_assert(GmiBodyRamp::sceneRamp(1,2)==1);
+    static_assert(GmiBodyRamp::sceneRamp(0,2)==2);
+    static_assert(GmiBodyRamp::sceneRamp(0,0)==0);
+    static_assert(GmiBodyRamp::choose(3,3,GmiBodyRamp::sceneRamp(0,2),4)==2);
+    static_assert(GmiBodyRamp::choose(1,0,GmiBodyRamp::sceneRamp(0,2),4)==1);
+    {
+        const std::filesystem::path native = L"C:\\\u5b66\u30de\u30b9\\gakumas\\mods\\\u7f8e\u94c3\\hmsz.bundle";
+        const auto utf8 = GakumasMod::Paths::Utf8(native);
+        assert(utf8.find("\xe5\xad\xa6\xe3\x83\x9e\xe3\x82\xb9") != std::string::npos);
+        assert(GakumasMod::Paths::FromUtf8(utf8) == native);
+        const auto sample = std::filesystem::temp_directory_path() /
+            (std::wstring(L"RC4_\u5b66\u30de\u30b9_\u7f8e\u94c3_") + std::to_wstring(GetCurrentProcessId()) + L".bundle");
+        const auto name = GakumasMod::Paths::Utf8(sample);
+        auto companion = sample;
+        companion += L".native.bundle";
+        assert(!std::filesystem::exists(companion));
+        assert(!GakumasMod::Paths::HasNativeBase(name));
+        std::ofstream(companion, std::ios::binary).close();
+        assert(!GakumasMod::Paths::HasNativeBase(name));
+        std::ofstream(companion, std::ios::binary) << "UnityFS";
+        assert(GakumasMod::Paths::HasNativeBase(name));
+        assert(std::filesystem::remove(companion));
+    }
+    {
+        GakumasMod::Runtime::Detail::BundleActivity bundle;
+        assert(!bundle.BeginUnload(true));  // another rule shares this bundle
+        assert(bundle.BeginUse() && bundle.BeginUse());
+        bundle.EndUse();
+        assert(!bundle.BeginUnload(false));
+        bundle.EndUse();
+        assert(bundle.BeginUnload(false));
+        assert(!bundle.BeginUse() && !bundle.BeginUnload(false));
+        bundle.EndUnload();
+        assert(bundle.BeginUse());  // enable again
+        bundle.EndUse();
+    }
     wchar_t tempBuffer[MAX_PATH]{};
     const auto length = GetTempPathW(MAX_PATH, tempBuffer);
     assert(length > 0 && length < MAX_PATH);

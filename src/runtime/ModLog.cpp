@@ -98,6 +98,15 @@ namespace GakumasMod::Log {
         Write(MinLevel(), "BOOT", msg);
     }
 
+    // Rare user-visible repairs should be recorded even at the default error level.
+    void NoticeFmt(const char* fmt, ...) {
+        va_list args;
+        va_start(args, fmt);
+        const auto result = VFormat(fmt, args);
+        va_end(args);
+        Write(MinLevel(), "NOTICE", result.c_str());
+    }
+
     void BannerFmt(const char* fmt, ...) {
         va_list args;
         va_start(args, fmt);

@@ -122,12 +122,91 @@ void* GmiBlock(void* material) {
 }
 
 // Read the current native cloth ramp on each submission, never freeze a scene texture.
-bool GmiBindActorRamp(void* renderer, void* block) {
+RendererEnvelope ReadEnvelope(void* renderer) {
+    RendererEnvelope env{};
+    static auto bounds = GmiMethod("Renderer","get_localBounds");
+    static auto update = GmiMethod("SkinnedMeshRenderer","get_updateWhenOffscreen");
+    env.valid = GmiValue(bounds,renderer,nullptr,env.local);
+    env.hasOffscreen = GmiValue(update,renderer,nullptr,env.offscreen);
+    return env;
+}
+
+void ApplyEnvelope(void* renderer, const RendererEnvelope& old, void* mesh) {
+    static auto setter = GmiMethod("Renderer","set_localBounds",{"Bounds"});
+    static auto readMesh = GmiMethod("Mesh","get_bounds");
+    static auto update = GmiMethod("SkinnedMeshRenderer","set_updateWhenOffscreen",{"Boolean"});
+    if (!mesh && old.hasOffscreen) {
+        bool state = old.offscreen;
+        void* args[]{ &state };
+        GmiCall(update,renderer,args);
+    }
+    if (!old.valid || !setter) return;
+    auto box = old.local;
+    if (mesh) {
+        // Unity Bounds stores center and extents, not min and max. Convert the
+        // mesh box into the renderer's root-bone space at bind time, never
+        // assuming that a skirt and its animated host share a local origin.
+        std::array<float,6> local{};
+        if (!GmiValue(readMesh,mesh,nullptr,local)) return;
+        auto* bones = GetSkinnedMeshRendererBones(renderer);
+        auto* bind = GetMeshBindposes(mesh);
+        auto* root = GetSkinnedMeshRendererRootBone(renderer);
+        if (!bones || !bind || !root || bones->max_length!=bind->max_length) return;
+        unsigned int index=0;
+        while (index<bones->max_length && bones->At(index)!=root) ++index;
+        if (index==bones->max_length) return;
+        const auto& m = bind->At(index).m;
+        for (int i=0;i<3;++i) {
+            float center=m[3][i], extent=0;
+            for (int j=0;j<3;++j) {
+                center+=m[j][i]*local[j];
+                extent+=std::abs(m[j][i])*local[3+j];
+            }
+            if (!std::isfinite(center) || !std::isfinite(extent) || extent<0) return;
+            const float lo=(std::min)(box[i]-box[i+3],center-extent);
+            const float hi=(std::max)(box[i]+box[i+3],center+extent);
+            box[i]=(lo+hi)*.5f;
+            box[i+3]=(hi-lo)*.5f;
+        }
+    }
+    void* args[]{box.data()};
+    const bool ok = GmiCall(setter,renderer,args);
+    Log::InfoFmt("[GmiBounds] %s applied=%d extents=%.3f/%.3f/%.3f",
+        mesh ? "expand" : "restore",ok,box[3],box[4],box[5]);
+}
+
+bool GmiBindActorRamp(void* renderer, void* block, bool material = false,
+        void* layer = nullptr, bool report = false) {
     static auto setTexture = GmiMethod("MaterialPropertyBlock", "SetTexture", { "Int32", "Texture" });
     static auto setFloat = GmiMethod("MaterialPropertyBlock", "SetFloat", { "Int32", "Single" });
     static auto hasProperty = GmiMethod("Material", "HasProperty", { "Int32" });
+    static auto matTexture = GmiMethod("Material","SetTexture",{"Int32","Texture"});
+    static auto matFloat = GmiMethod("Material","SetFloat",{"Int32","Single"});
+    auto writeFloat = material ? matFloat : setFloat;
+    auto writeTexture = material ? matTexture : setTexture;
     const auto materials = reinterpret_cast<UnityArray<void*>*>(GetRendererSharedMaterials(renderer));
+    int slot=0;
     void* source = materials && materials->max_length > 0 ? materials->At(0) : nullptr;
+    // A transparent submesh may use any host atlas. Do not borrow the skin
+    // ramp on slot zero when another host owns this layer's base texture.
+    if (source && layer) {
+        int baseId=GetShaderPropertyId("_BaseMap"), rampId=GetShaderPropertyId("_RampMap");
+        auto base=GetMaterialTexture(layer,baseId);
+        for (unsigned i=0;base && i<materials->max_length;++i) {
+            auto candidate=materials->At(i);
+            if (!IsNativeObjectAlive(candidate) || candidate==layer) continue;
+            bool has=false;
+            void* check[]{&rampId};
+            void* checkBase[]{&baseId};
+            if (GmiValue(hasProperty,candidate,check,has) && has &&
+                GmiValue(hasProperty,candidate,checkBase,has) && has &&
+                GetMaterialTexture(candidate,baseId)==base) {
+                source=candidate;
+                slot=static_cast<int>(i);
+                break;
+            }
+        }
+    }
     // Actor light masks index 16 actors, packed as four bytes in each uint.
     // Preserve renderer/per-material MPB precedence when copying the native index.
     static auto getMaterialFloat = GmiMethod("Material", "GetFloat", { "Int32" });
@@ -147,7 +226,6 @@ bool GmiBindActorRamp(void* renderer, void* block) {
         if (GmiCall(getRendererBlock, renderer, args)
             && GmiValue(hasBlockFloat, scratch, actorArgs, hasActor) && hasActor)
             GmiValue(getBlockFloat, scratch, actorArgs, actorIndex);
-        int slot = 0;
         void* slotArgs[]{ scratch, &slot };
         hasActor = false;
         if (GmiCall(getSlotBlock, renderer, slotArgs)
@@ -156,7 +234,7 @@ bool GmiBindActorRamp(void* renderer, void* block) {
     }
     int actorTarget = GetShaderPropertyId("_GmiActorIndex");
     void* actorSetArgs[]{ &actorTarget, &actorIndex };
-    if (!GmiCall(setFloat, block, actorSetArgs)) return false;
+    if (!GmiCall(writeFloat, block, actorSetArgs)) return false;
     int rampId = GetShaderPropertyId("_RampMap");
     bool has = false;
     void* hasArgs[]{ &rampId };
@@ -166,11 +244,45 @@ bool GmiBindActorRamp(void* renderer, void* block) {
     if (ready > 0) {
         int id = GetShaderPropertyId("_GmiActorRamp");
         void* args[]{ &id, ramp };
-        if (!GmiCall(setTexture, block, args)) ready = 0;
+        if (!GmiCall(writeTexture, block, args)) ready = 0;
+    }
+    int addId = GetShaderPropertyId("_RampAddMap");
+    void* addArgs[]{&addId};
+    bool hasAdd = false;
+    void* add = IsNativeObjectAlive(source) && GmiValue(hasProperty,source,addArgs,hasAdd) && hasAdd
+        ? GetMaterialTexture(source,addId) : nullptr;
+    float addReady = 0;
+    if (IsNativeObjectAlive(add)) {
+        int target = GetShaderPropertyId("_GmiRampAdd");
+        void* bindArgs[]{&target,add};
+        if (GmiCall(writeTexture,block,bindArgs)) addReady = 1;
+    }
+    int readyId = GetShaderPropertyId("_GmiRampAddReady");
+    void* readyArgs[]{&readyId,&addReady};
+    if (!GmiCall(writeFloat,block,readyArgs)) return false;
+    if (report) {
+        static auto find=GmiMethod("Material","FindPass",{"String"});
+        auto pass=[&](const char* name) {
+            int index=-1;
+            void* query[]{Il2cppString::New(name)};
+            return GmiValue(find,layer,query,index)?index:-1;
+        };
+        Log::InfoFmt("[GmiLighting] renderer=%p layer=%p hostSlot=%d actor=%.1f ramp=%d add=%d availablePassIndex_shadow=%d motion=%d outline=%d",
+            renderer,layer,slot,actorIndex,int(ready),int(addReady),pass("GmiShadowCaster"),
+            pass("GmiVelocity"),pass("GmiOutline"));
     }
     int id = GetShaderPropertyId("_GmiActorRampReady");
     void* args[]{ &id, &ready };
-    return GmiCall(setFloat, block, args);
+    return GmiCall(writeFloat, block, args);
+}
+
+void BindForwardLighting(void* renderer, void* material) {
+    static auto has = GmiMethod("Material","HasProperty",{"Int32"});
+    int id=GetShaderPropertyId("_GmiActorRampReady");
+    void* args[]{&id};
+    bool supported=false;
+    if (GmiValue(has,material,args,supported) && supported)
+        GmiBindActorRamp(renderer,material,true);
 }
 
 // Asset replacement patches a prefab. Its scene clones are different renderers;
@@ -234,7 +346,7 @@ void GmiRefreshLiveDraws(int frame) {
 
 void DrawGmiBakedTransparency(void* post, void* cmd, void* source) {
     if (!post || !cmd || !source || !g_currentCamera
-        || !g_pipelineMatricesValid || g_afterDofDraws.empty()) return;
+        || !g_pipelineMatricesValid || !g_gmiBakedBound) return;
     static auto getFrame = GmiMethod("Time", "get_frameCount");
     static auto getFloat = GmiMethod("Material", "GetFloat", { "Int32" });
     static auto findPass = GmiMethod("Material", "FindPass", { "String" });
@@ -313,6 +425,7 @@ void DrawGmiBakedTransparency(void* post, void* cmd, void* source) {
     const auto start = std::chrono::steady_clock::now();
     int count = 0;
     const bool logFrame = frame - lastLoggedFrame >= 300;
+    void* readyRenderer=nullptr;
     auto skipped = [&](const GmiAfterDofDraw& item, const char* reason) {
         if (logFrame) Log::InfoFmt("[GmiBaked] skip renderer=%p slot=%d reason=%s",
             GmiHandleTarget(item.renderer), item.submesh, reason);
@@ -322,7 +435,10 @@ void DrawGmiBakedTransparency(void* post, void* cmd, void* source) {
         void* material = GmiHandleTarget(item.material);
         if (!IsNativeObjectAlive(renderer) || !IsNativeObjectAlive(material)) { skipped(item, "destroyed"); continue; }
         if (frame - item.firstSeen < GMI_SETTLE_FRAMES) { skipped(item, "settling"); continue; }
-        if (!GmiRendererReady(renderer)) { skipped(item, "skin-not-ready"); continue; }
+        if (renderer!=readyRenderer) {
+            if (!GmiRendererReady(renderer)) { skipped(item, "skin-not-ready"); continue; }
+            readyRenderer=renderer;
+        }
         int enabledId = GetShaderPropertyId("_GmiBakedAfterDof");
         void* floatArgs[]{ &enabledId };
         float enabled = 0;
@@ -354,7 +470,8 @@ void DrawGmiBakedTransparency(void* post, void* cmd, void* source) {
             return GmiCall(setVector, block, args);
         };
         if (!matrix("_GmiMVP", mvp) || !matrix("_GmiMV", mv) || !matrix("_GmiModel", world)
-            || !matrix("_GmiLightingView", view) || !GmiBindActorRamp(renderer, block)) continue;
+            || !matrix("_GmiLightingView", view) || !GmiBindActorRamp(renderer, block, false, material,
+                logFrame || frame-item.firstSeen==GMI_SETTLE_FRAMES)) continue;
         if (!vector("_GmiViewport", { float(width), float(height), 0.0f, diagnostic ? 1.0f : 0.0f })
             || !vector("_GmiDepthProjection", { gpu[10], gpu[14], gpu[11], gpu[15] })
             || !vector("_GmiDepthSettings", { 1.0f /*encoded*/, 0.005f /*epsilon*/, depth ? 1.0f : 0.0f, 0.0f })) continue;
@@ -367,13 +484,18 @@ void DrawGmiBakedTransparency(void* post, void* cmd, void* source) {
         if (!GmiValue(findPass, material, passArgs, pass) || pass < 0) { skipped(item, "missing-pass"); continue; }
         int submesh = item.submesh;
         void* drawArgs[]{ mesh, const_cast<float*>(identity.data()), material, &submesh, &pass, block };
-        if (GmiCall(drawMesh, cmd, drawArgs)) ++count;
+        if (GmiCall(drawMesh, cmd, drawArgs)) {
+            ++count;
+            if (logFrame || frame-item.firstSeen==GMI_SETTLE_FRAMES)
+                Log::InfoFmt("[GmiSubmit] frame=%d pass=GmiBakedAfterDof index=%d renderer=%p name=%s slot=%d",
+                    frame,pass,renderer,GetUnityObjectNameString(renderer).c_str(),submesh);
+        } else skipped(item,"DrawMesh");
     }
     if (frame - lastLoggedFrame >= 300) {
         lastLoggedFrame = frame;
         const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
         Log::InfoFmt("[GmiBaked] frame=%d camera=%s draws=%d cpuBakeAndSubmitMs=%.3f depth=%s target=%dx%d diagnostic=%d",
             frame, GetUnityObjectNameString(g_currentCamera).c_str(), count, ms, depthField.c_str(), width, height, diagnostic);
-        Log::InfoFmt("[GmiBaked] registeredPrefabSlots=%zu liveSceneSlots=%zu", g_afterDofDraws.size(), g_gmiLiveDraws.size());
+        Log::InfoFmt("[GmiBaked] debugPrefabSlots=%zu liveSceneSlots=%zu", g_afterDofDraws.size(), g_gmiLiveDraws.size());
     }
 }

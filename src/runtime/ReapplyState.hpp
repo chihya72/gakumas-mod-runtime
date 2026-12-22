@@ -6,6 +6,26 @@
 #include <vector>
 
 namespace GakumasMod::Runtime::Detail {
+    // The caller serializes these short state changes, never Unity callbacks.
+    // A reentrant lookup must not borrow a handle while Unload(false) runs.
+    struct BundleActivity {
+        std::size_t readers{};
+        bool unloading{};
+
+        bool BeginUse() {
+            if (unloading) return false;
+            ++readers;
+            return true;
+        }
+        void EndUse() { --readers; }
+        bool BeginUnload(bool stillEnabled) {
+            if (stillEnabled || readers || unloading) return false;
+            unloading = true;
+            return true;
+        }
+        void EndUnload() { unloading = false; }
+    };
+
     struct ReapplyRendererIdentity {
         std::string sourceName;
         void* originalMesh{};

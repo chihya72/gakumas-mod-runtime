@@ -21,6 +21,7 @@ namespace GakumasMod::Log {
     // plugin never loaded" -- which is the first thing anyone checks.
     void Banner(const char* msg);
     void BannerFmt(const char* fmt, ...);
+    void NoticeFmt(const char* fmt, ...);
 
     void Info(const char* msg);
     void InfoFmt(const char* fmt, ...);

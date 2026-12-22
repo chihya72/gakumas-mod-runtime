@@ -20,7 +20,7 @@ using GmiRenderPlanarFn = void (*)(void*, void*, void*, void*, int, void*, int, 
 GmiRenderPlanarFn g_gmiRenderPlanarOrig{};
 
 void GmiDrawIntoReflection(void** contextPtr, int mirror) {
-    if (!contextPtr) return;
+    if (!contextPtr || !g_gmiBakedBound) return;
     static auto getFrame = GmiMethod("Time", "get_frameCount");
     static auto getEnabled = GmiMethod("Renderer", "get_enabled");
     static auto getGo = GmiMethod("Component", "get_gameObject");
@@ -45,6 +45,7 @@ void GmiDrawIntoReflection(void** contextPtr, int mirror) {
     if (g_gmiLiveDraws.empty()) return;
     void* cmd = AcquireScratchCommandBuffer();
     if (!cmd) return;
+    static int lastLogged = -1000;
     int count = 0;
     for (const auto& item : g_gmiLiveDraws) {
         void* renderer = GmiHandleTarget(item.renderer);
@@ -70,17 +71,21 @@ void GmiDrawIntoReflection(void** contextPtr, int mirror) {
         void* mesh = GmiBake(renderer, frame);
         if (!mesh) continue;
         void* block = GmiBlock(material);
-        if (!block || !GmiBindActorRamp(renderer, block)) continue;
+        if (!block || !GmiBindActorRamp(renderer, block, false, material)) continue;
         void* passArgs[]{ Il2cppString::New("GmiBakedReflection") };
         int pass = -1;
         if (!GmiValue(findPass, material, passArgs, pass) || pass < 0) continue;
         int submesh = item.submesh;
         void* drawArgs[]{ mesh, world.data(), material, &submesh, &pass, block };
-        if (GmiCall(drawMesh, cmd, drawArgs)) ++count;
+        if (GmiCall(drawMesh, cmd, drawArgs)) {
+            ++count;
+            if (frame-lastLogged>=300 || frame-item.firstSeen==GMI_SETTLE_FRAMES)
+                Log::InfoFmt("[GmiSubmit] frame=%d pass=GmiBakedReflection index=%d mirror=%d renderer=%p name=%s slot=%d",
+                    frame,pass,mirror,renderer,GetUnityObjectNameString(renderer).c_str(),submesh);
+        }
     }
     if (!count) return;
     execute(contextPtr, cmd);
-    static int lastLogged = -1000;
     if (frame - lastLogged >= 300) {
         lastLogged = frame;
         Log::InfoFmt("[GmiReflection] frame=%d mirror=%d draws=%d liveSlots=%zu",
