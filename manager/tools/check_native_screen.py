@@ -38,6 +38,15 @@ def check(data):
     }.items():
         if not set(fields).issubset(classes[t][1]):
             raise ValueError(f'Unexpected fields in {t}')
+    for typ, names in {
+        'Campus.Common.UI.CampusSimpleTab': ['UpdateAllPageStates()', 'InitializeAsync(ct)'],
+        'Campus.OutGame.OutGameFooterView': ['get_BackButton()', 'get_HomeButton()'],
+        'Campus.Common.MenuView': ['get_CloseButton()'],
+        'Qua.UI.ButtonBase': ['OnClickedHandler()'],
+    }.items():
+        for name in names:
+            if name not in classes.get(typ, ([], []))[0]:
+                raise ValueError(f'Missing {typ}.{name}')
     env = UnityPy.load(str(data / 'data.unity3d'))
     resources = next(o for o in env.objects if o.type.name == 'ResourceManager')
     entry = dict(resources.read_typetree()['m_Container'])['prefabs/screen/settingtopscreen']
@@ -45,6 +54,7 @@ def check(data):
     source = next(o for o in env.objects if o.assets_file.name == 'resources.assets'
                   and o.path_id == entry['m_PathID'] and o.type.name == 'GameObject').read()
     root = source.m_Component[0].component.read()
+    require(root, 'SettingTopScreenView')
     canvas = child(root, 'ScreenCanvas')
     require(canvas, 'CampusCanvas', 'CampusGraphicRaycaster')
     require(child(canvas, 'ContentArea/OverlayTitle'), 'OverlayTitleView')

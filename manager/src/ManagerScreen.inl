@@ -2,7 +2,7 @@
 // from an active settings screen. The instance root stays inactive until
 // the configuration pages have been removed and both data sets are bound.
 struct NativeUi {
-    void *gameClass{}, *gameType{}, *rect{}, *tab{}, *page{}, *tabButton{}, *group{},
+    void *settingView{}, *gameClass{}, *gameType{}, *rect{}, *tab{}, *page{}, *tabButton{}, *group{},
         *toggle{}, *button{}, *canvas{}, *title{}, *transition{}, *canvasGroup{};
     const void *load{}, *add{}, *setParent{}, *child{}, *count{}, *setName{},
         *setTitle{}, *getPosition{}, *getPivot{}, *getRect{}, *layout{}, *switchSet{}, *switchDisabled{};
@@ -12,9 +12,14 @@ struct NativeView {
     void *root{}, *tab{}, *title{}, *group{}, *footer{}, *canvas{}, *bar{},
         *home{}, *help{}, *back{}, *menu{}, *content[2]{}, *buttons[2]{};
     std::vector<void*> handles;
+    void *page[2]{}, *settingsOrigin{};
+    ULONGLONG navigationDeadline{};
+    void *emptyTitle[2]{}, *emptyDetail[2]{};
+    int firstLayoutFrames{};
+    bool menuRequested{};
     int delay{}, waiting{}, index{-1};
     bool ready{}, escapeHeld{};
-    enum Action { None, Back, Home, Help, Menu } action{};
+    enum Action { None, Back, Home, Help, Menu, Destination } action{};
 };
 NativeView g_view;
 void* g_footerHandle{};
@@ -187,6 +192,8 @@ void* BuildPage(void* parent, void* scrollTemplate, int index) {
     auto scroll=CloneUnder(scrollTemplate,rect);
     auto content=Node(scroll,"Viewport/Content");
     if (!page || !ClearChildren(content)) return nullptr;
+    g_view.page[index]=Hold(page);
+    if (!g_view.page[index]) return nullptr;
     g_view.content[index]=Hold(content);
     Call(g_rectSetAnchoredPosition,content,{&zero},"reset scroll");
     return page;
@@ -266,6 +273,8 @@ bool BuildRows(int index, void* rowTemplate,const MasterCatalog& catalog,
         auto toggle=Component(Node(row,"VSyncSwitch"),uiApi.toggle);
         if (!title || !detail || !toggle || !Active(ObjectOf(row),true)) return false;
         if (items.empty()) {
+            g_view.emptyTitle[index]=Hold(title);
+            g_view.emptyDetail[index]=Hold(detail);
             SetCampusText(title,index ? "暂无发型 MOD" : "暂无服装 MOD","empty title");
             SetCampusText(detail,"请将 MOD 放入 gakumas-mod\\mods 后重新启动游戏。","empty detail");
             Active(ObjectOf(toggle),false);
@@ -337,13 +346,43 @@ void CloseManager() {
     Log("Mod menu: native manager closed.");
 }
 
+bool InHierarchy(void* component) {
+    bool active{};
+    auto obj=Alive(component) ? ObjectOf(component) : nullptr;
+    return obj && CallValue(g_gameObjectGetActiveInHierarchy,obj,{},"active hierarchy",active) && active;
+}
+
+// Observe only the screen behind this menu. Never alter the settings
+// canvas, invoke its presenter or retain it beyond this overlay.
+void* SettingsOrigin() {
+    if (!uiApi.settingView) return nullptr;
+    auto views=static_cast<ManagedArray*>(Call(g_resourcesFindObjectsOfTypeAll,nullptr,
+        {uiApi.settingView},"identify navigation origin"));
+    if (!views || views->length>128) return nullptr;
+    for (uintptr_t i=0;i<views->length;++i) {
+        auto view=views->items[i];
+        if (InHierarchy(view)) {
+            auto canvas=Node(TransformOf(view),"ScreenCanvas");
+            if (InHierarchy(canvas)) return Hold(canvas);
+        }
+    }
+    return nullptr;
+}
+
 bool BuildManager() {
     auto& v=g_view;
-    if (v.root) return true;
+    if (v.root) {
+        if (v.ready && !v.navigationDeadline) {
+            v.menuRequested=false;
+            Run(v.footer,"CloseGlobalMenu");
+        }
+        return true;
+    }
     ModPresentationModel model;
     if (!LoadPresentationModel(model) || !g_footerHandle) return false;
     auto footer=UnityResolve::Invoke<void*>("il2cpp_gchandle_get_target",g_footerHandle);
     if (!Alive(footer) || !(v.footer=Hold(footer))) return false;
+    v.settingsOrigin=SettingsOrigin();
     auto source=Call(uiApi.load,nullptr,{UnityResolve::UnityType::String::New("prefabs/screen/settingtopscreen"),
         uiApi.gameType},"read native screen prefab");
     if (!source) return false;
@@ -450,10 +489,38 @@ bool FinishTabs() {
         Call(uiApi.switchSet,b.toggle,{&b.displayedState,&animate},"synchronize active switch");
     }
     Call(uiApi.layout,nullptr,{TransformOf(v.group)},"layout native tabs");
-    int index=0;
-    if (!Run(v.tab,"OpenByIndexImmediate",{&index})) return false;
-    Run(v.group,"SetSelectIndex",{&index});
+    // InitializeAsync may already report index zero while both pages
+    // are hidden. Complete both immediate transitions before rendering.
+    int other=1, index=0;
+    if (!Run(v.tab,"OpenByIndexImmediate",{&other}) ||
+        !Run(v.tab,"OpenByIndexImmediate",{&index}) ||
+        !Run(v.tab,"UpdateAllPageStates") ||
+        !Run(v.group,"SetSelectIndex",{&index})) return false;
+    auto first=ObjectOf(v.page[0]);
+    if (!Active(first,true)) return false;
+    // The tab controller owns visibility of offscreen pages (including
+    // always-active flick targets). Don't force-disable the hair page.
+    Vector2 origin{};
+    auto rectTransform=TransformOf(v.page[0]);
+    Call(g_rectSetAnchoredPosition,rectTransform,{&origin},"initial page position");
+    if (auto fade=Get(v.page[0],"get_RootFade")) {
+        float opacity=1.f;
+        bool interactive=true;
+        Run(fade,"set_alpha",{&opacity});
+        Run(fade,"set_interactable",{&interactive});
+        Run(fade,"set_blocksRaycasts",{&interactive});
+    }
+    Call(uiApi.layout,nullptr,{rectTransform},"layout visible page");
+    Call(uiApi.layout,nullptr,{v.content[0]},"layout visible rows");
+    int selected=-1;
+    if (!Number(v.tab,"get_CurrentIndex",selected) || selected!=0 ||
+        !InHierarchy(v.content[0])) {
+        LogErrorF("Mod menu: initial page activation failed index=%d",selected);
+        return false;
+    }
+    LogF("Mod menu: initial costume page active, originSettings=%d",v.settingsOrigin!=nullptr);
     if (!Run(v.footer,"CloseGlobalMenu")) return false;
+    v.firstLayoutFrames=2;
     v.ready=true;
     LogF("Mod menu: native manager ready pages=%d switches=%zu footer=1 tabWidth=%.1f",count,g_toggleBindings.size(),width);
     GakumasMod::Runtime::AuditLivePatches("mod menu opened");
@@ -461,27 +528,61 @@ bool FinishTabs() {
 }
 
 void LeaveNative(NativeView::Action action) {
-    auto footer=g_view.footer;
-    CloseManager();
-    if (!Alive(footer)) return;
+    auto& v=g_view;
+    v.action=NativeView::None;
+    LogF("Mod menu: navigation action=%d settingsOrigin=%d",int(action),v.settingsOrigin!=nullptr);
     void* token=nullptr;
-    if (action==NativeView::Menu) Run(footer,"OpenGlobalMenuAsync",{&token});
-    if (action==NativeView::Help) Run(footer,"OpenHelpAsync",{&token});
-    if (action==NativeView::Home) {
-        auto home=Get(Get(footer,"get_View"),"get_HomeButton");
-        if (home) Run(home,"OnClickedHandler");
+    if (action==NativeView::Menu) {
+        v.menuRequested=Run(v.footer,"OpenGlobalMenuAsync",{&token});
+        return;
     }
+    if (action==NativeView::Help) {
+        Run(v.footer,"OpenHelpAsync",{&token});
+        return;
+    }
+    if (action==NativeView::Destination) { CloseManager(); return; }
+    const bool covered=InHierarchy(v.settingsOrigin);
+    if (action==NativeView::Home || covered) {
+        auto button=Get(Get(v.footer,"get_View"),action==NativeView::Home ?
+                        "get_HomeButton" : "get_BackButton");
+        // Dispatch through the live footer once, keeping our canvas in
+        // place until the underlying settings screen has left the stack.
+        if (!Alive(button) || !Run(button,"OnClickedHandler")) {
+            LogError("Mod menu: footer navigation unavailable.");
+            return;
+        }
+        if (covered) {
+            v.navigationDeadline=GetTickCount64()+4000;
+            return;
+        }
+    }
+    CloseManager();
 }
 
 void ProcessManager() {
     auto& v=g_view;
     if (!v.root) return;
     bool escape=(GetKeyState(VK_ESCAPE)&0x8000)!=0 && GetActiveWindow()==GetForegroundWindow();
-    if (!Alive(v.root) || !Alive(v.footer) || (escape && !v.escapeHeld)) {
-        CloseManager();
+    if (!Alive(v.root) || !Alive(v.footer)) { CloseManager(); return; }
+    if (v.navigationDeadline) {
+        if (!InHierarchy(v.settingsOrigin)) {
+            Log("Mod menu: underlying navigation completed.");
+            CloseManager();
+        } else if (GetTickCount64()>=v.navigationDeadline) {
+            LogError("Mod menu: footer navigation timed out; releasing overlay.");
+            CloseManager();
+        }
         return;
     }
+    bool back=escape && !v.escapeHeld;
     v.escapeHeld=escape;
+    if (back && v.ready) {
+        bool menuVisible=false;
+        for (const auto& entry:g_entries)
+            if (InHierarchy(entry.button)) { menuVisible=true; break; }
+        if (!menuVisible) LeaveNative(NativeView::Back);
+        return;
+    }
     if (v.delay>0) {
         if (--v.delay==0 && !EnterNativeScreen()) {
             LogError("Mod menu: native screen initialization failed."); CloseManager();
@@ -496,7 +597,22 @@ void ProcessManager() {
     int current{};
     if (Number(v.tab,"get_CurrentIndex",current) && current!=v.index) {
         v.index=current;
+        if (current>=0 && current<2 && v.emptyTitle[current]) {
+            SetCampusText(v.emptyTitle[current],current ? "暂无发型 MOD" : "暂无服装 MOD","active empty title");
+            SetCampusText(v.emptyDetail[current],"请将对应类型的 MOD 放入 gakumas-mod\\mods 后重新启动游戏。","active empty detail");
+        }
         LogF("Mod menu: native tab selected index=%d",current);
+    }
+    if (v.firstLayoutFrames && --v.firstLayoutFrames==0 && v.index==0) {
+        auto rect=TransformOf(v.page[0]);
+        Call(uiApi.layout,nullptr,{rect},"settled costume layout");
+        Vector2 pos{};
+        CallValue(uiApi.getPosition,rect,{},"settled page position",pos);
+        float alpha=1.f;
+        if (auto fade=Get(v.page[0],"get_RootFade"))
+            CallValue(FindMethodOnObject(fade,"get_alpha",0),fade,{},"settled page opacity",alpha);
+        LogF("Mod menu: settled costume content active=%d x=%.1f y=%.1f alpha=%.2f",
+            InHierarchy(v.content[0]),pos.x,pos.y,alpha);
     }
     for (auto& b:g_toggleBindings) {
         if (!b.clicked) continue;
@@ -548,9 +664,20 @@ void UNITY_CALLING_CONVENTION PressHook(void* self, void* method) {
         GuardedManager(true);
         return;
     }
-    if (g_pressOriginal) g_pressOriginal(self,method);
     auto& v=g_view;
-    if (!self || !v.ready) return;
+    if (self && v.ready && v.menuRequested) {
+        for (const auto& entry:g_entries) {
+            if (!InHierarchy(entry.owner)) continue;
+            auto buttons=ComponentsInChildren(entry.owner,uiApi.button);
+            if (std::find(buttons.begin(),buttons.end(),self)==buttons.end()) continue;
+            v.menuRequested=false;
+            if (self!=Get(entry.owner,"get_CloseButton")) v.action=NativeView::Destination;
+            break;
+        }
+    }
+    if (g_pressOriginal) g_pressOriginal(self,method);
+    if (!self || !v.ready || v.navigationDeadline) return;
+    if (self==v.back || self==v.home || self==v.menu || self==v.help) v.menuRequested=false;
     if (self==v.back) v.action=NativeView::Back;
     else if (self==v.home) v.action=NativeView::Home;
     else if (self==v.menu) v.action=NativeView::Menu;

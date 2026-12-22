@@ -1199,6 +1199,7 @@ namespace GakumasModManager {
             const auto rebuild=ui ? ui->Get("LayoutRebuilder","UnityEngine.UI") : nullptr;
             if (!text || !footerClass || !title || !toggle || !nativeCanvas || !rebuild) return;
             g_nativeText=ManagedTypeOf(text);
+    uiApi.settingView=ManagedTypeOf(assembly->Get("SettingTopScreenView","Campus.OutGame"));
             g_setText=FindMethodInClass(text->address,"set_text",1);
             g_localize=FindMethodInClass(text->address,"set_LocalizeKey",1);
             uiApi.layout=FindMethodInClass(rebuild->address,"ForceRebuildLayoutImmediate",1);
