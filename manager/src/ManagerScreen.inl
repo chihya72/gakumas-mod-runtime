@@ -17,6 +17,8 @@ struct NativeView {
     void *reloadTask{}, *homeManager{};
     int situation{};
     ModToggleBinding* reloading{};
+    ULONGLONG retryAt{}, verifyUntil{};
+    bool waitingForIdle{}, recovered{};
     ULONGLONG deadline{};
     void *emptyTitle[2]{}, *emptyDetail[2]{};
     int firstLayoutFrames{};
@@ -619,32 +621,85 @@ void ReloadStatus(ModToggleBinding& row,const char* status) {
     LogF("Mod menu: actor refresh mod=%s status=%s",row.modId.c_str(),status);
 }
 
-void RequestActorReload(ModToggleBinding& row) {
+void* ActorScreen(void* origin) {
+    auto current=origin;
+    for (int i=0;current && i<5;++i) {
+        auto name=ClassNameOf(current);
+        if (!std::strcmp(name,"HomeTopScreenPresenter") ||
+            !std::strcmp(name,"CostumeSelectScreenPresenter")) break;
+        auto next=Get(current,"get_TopScreen");
+        if (!next || next==current) next=Get(current,"get_TopNode");
+        if (!next || next==current) break;
+        current=next;
+    }
+    return current;
+}
+
+void FinishActorReload(bool ok) {
     auto& v=g_view;
-    ReloadStatus(row,"已保存，请重新进入换装");
-    if (v.reloading || !Alive(v.origin)) return;
-    auto screen=ClassNameOf(v.origin);
+    ReloadStatus(*v.reloading,ok ? "角色网格已更新" : "未确认生效，请重新进入换装");
+    GakumasMod::Runtime::AuditLivePatches("after actor reload");
+    v.homeManager=v.reloadTask=nullptr;
+    v.reloading=nullptr;
+    v.waitingForIdle=v.recovered=false;
+    v.retryAt=v.verifyUntil=0;
+    bool input=true;
+    Run(v.gate,"set_interactable",{&input});
+}
+
+bool AwaitActor(void* task) {
+    auto& v=g_view;
+    if (!task || std::strcmp(ClassNameOf(task),"UniTask")) return false;
+    v.reloadTask=Hold(Call(FindMethodOnObject(task,"GetAwaiter",0),g_objectUnbox(task),{},"reload awaiter"));
+    if (!v.reloadTask) return false;
+    v.deadline=GetTickCount64()+15000;
+    return true;
+}
+
+bool RecoverHome() {
+    auto& v=g_view;
+    if (!v.homeManager || v.recovered) return false;
+    v.recovered=true;
+    void* token=nullptr;
+    LogF("Mod menu: recovering home actor situation=%d",v.situation);
+    return AwaitActor(Call(FindMethodOnObject(v.homeManager,"UpdateCharactersAsync",1),
+        v.homeManager,{&token},"recover home actors"));
+}
+
+void StartActorReload() {
+    auto& v=g_view;
+    v.waitingForIdle=false;
+    if (!Alive(v.origin) || Get(v.scene,"get_TopNode")!=v.origin) return;
+    auto presenter=ActorScreen(v.origin);
+    if (!presenter) return;
+    auto screen=ClassNameOf(presenter);
+    LogF("Mod menu: actor route origin=%s screen=%s mod=%s",ClassNameOf(v.origin),screen,v.reloading->modId.c_str());
     void* token=nullptr;
     void* task=nullptr;
-    if (!std::strcmp(screen,"HomeTopScreenPresenter") && uiApi.homeManager) {
+    if ((!std::strcmp(screen,"HomeTopScreenPresenter") || !std::strcmp(screen,"HomeWindowPresenter")) && uiApi.homeManager) {
         auto manager=Call(FindMethodInClass(uiApi.homeManager,"get_Instance",0),nullptr,{},"home manager");
         auto layout=Get(manager,"get_SceneLayout");
         bool busy=true, alive=false;
-        if (!layout || !Number(layout,"get_CurrentType",v.situation) || !v.situation ||
-            !CallValue(FindMethodOnObject(manager,"get_IsWaitTransitionMotion",0),manager,{},"home motion",busy) || busy ||
-            !CallValue(FindMethodOnObject(manager,"IsActorAlive",1),manager,{&v.situation},"home actor",alive) || !alive) return;
+        if (!layout || !Number(layout,"get_CurrentType",v.situation) ||
+            !CallValue(FindMethodOnObject(manager,"get_IsWaitTransitionMotion",0),manager,{},"home motion",busy)) return;
+        if (busy || !v.situation) { v.waitingForIdle=true; return; }
+        if (!CallValue(FindMethodOnObject(manager,"IsActorAlive",1),manager,{&v.situation},"home actor",alive)) return;
+        if (!alive) { v.waitingForIdle=true; return; }
         auto load=FindMethodOnObject(manager,"TryLoadActorAsync",2);
-        if (!CompiledBodyOf(load) || !CompiledBodyOf(FindMethodOnObject(manager,"ResetCurrentSituationType",0))) return;
+        if (!CompiledBodyOf(load) || !CompiledBodyOf(FindMethodOnObject(manager,"ResetCurrentSituationType",0)) ||
+            !CompiledBodyOf(FindMethodOnObject(manager,"UpdateCharactersAsync",1)) ||
+            !CompiledBodyOf(FindMethodOnObject(manager,"DestroyActor",1))) return;
         v.homeManager=Hold(manager);
         if (!v.homeManager) return;
         Run(manager,"TryCancelTapReactionCancellationToken");
         if (!Run(manager,"DestroyActor",{&v.situation})) return;
         task=Call(load,manager,{&v.situation,&token},"recreate current home actor");
     } else if (!std::strcmp(screen,"CostumeSelectScreenPresenter")) {
-        auto controller=Ref(v.origin,"_costume3DController");
+        auto controller=Ref(presenter,"_costume3DController");
         bool busy=true;
         if (!controller || !CallValue(FindMethodOnObject(controller,"get_IsChangeCostume",0),
-            controller,{},"costume motion",busy) || busy) return;
+            controller,{},"costume motion",busy)) return;
+        if (busy) { v.waitingForIdle=true; return; }
         auto bodyId=ManagedStringValue(controller,FindMethodOnObject(controller,"get_CurrentActorBodyCostumeId",0),"body id");
         auto headId=ManagedStringValue(controller,FindMethodOnObject(controller,"get_CurrentActorHeadCostumeId",0),"head id");
         if (bodyId.empty() || headId.empty()) return;
@@ -662,11 +717,16 @@ void RequestActorReload(ModToggleBinding& row) {
         LogF("Mod menu: deferred actor reload on %s",screen);
         return;
     }
-    if (!task || std::strcmp(ClassNameOf(task),"UniTask")) return;
-    v.reloadTask=Hold(Call(FindMethodOnObject(task,"GetAwaiter",0),g_objectUnbox(task),{},"reload awaiter"));
-    if (!v.reloadTask) return;
+    if (!task && v.homeManager) { RecoverHome(); return; }
+    AwaitActor(task);
+}
+
+void RequestActorReload(ModToggleBinding& row) {
+    auto& v=g_view;
+    if (v.reloading) return;
     v.reloading=&row;
-    v.deadline=GetTickCount64()+15000;
+    v.waitingForIdle=true;
+    v.deadline=GetTickCount64()+4000;
     bool input=false;
     Run(v.gate,"set_interactable",{&input});
     ReloadStatus(row,"正在重新加载角色");
@@ -674,6 +734,22 @@ void RequestActorReload(ModToggleBinding& row) {
 
 void PollActorReload() {
     auto& v=g_view;
+    auto now=GetTickCount64();
+    if (now<v.retryAt) return;
+    if (v.waitingForIdle) {
+        if (now>=v.deadline) { FinishActorReload(false); return; }
+        v.retryAt=now+150;
+        StartActorReload();
+        if (!v.waitingForIdle && !v.reloadTask) FinishActorReload(false);
+        return;
+    }
+    if (v.verifyUntil) {
+        if (GakumasMod::Runtime::VerifyActorReload(v.reloading->modId,v.reloading->enabled))
+            FinishActorReload(true);
+        else if (now>=v.verifyUntil) FinishActorReload(false);
+        else v.retryAt=now+150;
+        return;
+    }
     auto a=v.reloadTask;
     bool done=false,ok=false;
     if (CallValue(FindMethodOnObject(a,"get_IsCompleted",0),g_objectUnbox(a),{},"actor task",done) &&
@@ -687,13 +763,13 @@ void PollActorReload() {
              v.homeManager,{&current},"reloaded actor alive",alive) && alive &&
            Run(v.homeManager,"ResetCurrentSituationType");
     }
-    ok=ok && GakumasMod::Runtime::VerifyActorReload(v.reloading->modId,v.reloading->enabled);
-    ReloadStatus(*v.reloading,ok ? "角色网格已更新" : "未确认生效，请重新进入换装");
-    GakumasMod::Runtime::AuditLivePatches("after actor reload");
-    v.homeManager=v.reloadTask=nullptr;
-    v.reloading=nullptr;
-    bool input=true;
-    Run(v.gate,"set_interactable",{&input});
+    v.reloadTask=nullptr;
+    if (!ok) {
+        if (done && v.homeManager && Get(v.scene,"get_TopNode")==v.origin && RecoverHome()) return;
+        FinishActorReload(false);
+        return;
+    }
+    v.verifyUntil=now+2000;
 }
 
 void ProcessManager() {

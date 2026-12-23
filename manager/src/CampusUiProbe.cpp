@@ -1422,7 +1422,7 @@ namespace GakumasModManager {
             if (Install(g_menuPresenter->Get<UnityResolve::Method>("SetEvent"),
                     reinterpret_cast<void*>(&SetEventHook),
                     reinterpret_cast<void**>(&g_setEventOriginal), "MenuPresenter.SetEvent"))
-                Log("Mod menu: RC5 native5 async controls installed.");
+                Log("Mod menu: RC5 native6 async controls installed.");
         }
     }
 

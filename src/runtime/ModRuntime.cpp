@@ -232,6 +232,7 @@ namespace GakumasMod::Runtime {
             std::shared_ptr<void> sourceOwner;
             std::shared_ptr<void> materialOwner;
             std::shared_ptr<void> meshOwner;
+            std::vector<std::shared_ptr<void>> slotOwners;
             RendererEnvelope originalEnvelope;
             std::string modId;
             std::string sourceName;
@@ -6134,6 +6135,9 @@ namespace GakumasMod::Runtime {
             return result;
         }
 
+        std::shared_ptr<void> HoldSwapResource(void* value);
+        static thread_local std::string pendingActorReload;
+
         void RememberRendererPatch(ReversibleRendererPatch patch) {
             std::lock_guard lock(g_reversiblePatchMutex);
             const auto duplicate = std::find_if(
@@ -6146,6 +6150,9 @@ namespace GakumasMod::Runtime {
                 });
             if (duplicate == g_reversibleRendererPatches.end()) {
                 g_reversibleRendererPatches.push_back(std::move(patch));
+            } else if (patch.nativePrefab && duplicate->nativePrefab) {
+                // Cached replacement, fresh source bundle. Keep the current undo resources.
+                *duplicate = std::move(patch);
             }
         }
 
@@ -6193,6 +6200,9 @@ namespace GakumasMod::Runtime {
 
             if (replacement.nativeBase && !replacement.surfaces.empty()) {
                 patch.nativePrefab = true;
+                patch.meshOwner=HoldSwapResource(originalMesh);
+                for (auto mat:originalMaterials)
+                    if (mat) patch.slotOwners.push_back(HoldSwapResource(mat));
                 replacement.surfaces.back().undo = std::make_shared<ReversibleRendererPatch>(patch);
             }
             RememberRendererPatch(std::move(patch));
@@ -6527,7 +6537,15 @@ namespace GakumasMod::Runtime {
                 if (slots->max_length) TrackBodyRamp(slots->At(0),nullptr,rule.sourceName,false);
                 RefreshSkinnedMeshRendererState(r);
                 RememberRendererPatch(s.undo);
-                if (GetSkinnedMeshRendererSharedMesh(r)==mesh) ++applied;
+                auto actualBones=GetSkinnedMeshRendererBones(r);
+                auto actualSlots=static_cast<UnityArray<void*>*>(GetRendererSharedMaterials(r));
+                if (GetSkinnedMeshRendererSharedMesh(r)==mesh && actualBones && actualSlots &&
+                    actualBones->max_length==bones->max_length && actualSlots->max_length==slots->max_length &&
+                    GetSkinnedMeshRendererRootBone(r)==root) ++applied;
+                else {
+                    pendingActorReload=rule.modId;
+                    Log::WarnFmt("[ModAsset] Native resume readback failed mod=%s",rule.modId.c_str());
+                }
             }
             Log::InfoFmt("[ModAsset] Native resume mod=%s sameActor=%zu chainsRebuilt=0",rule.modId.c_str(),applied);
             return applied;
@@ -6654,21 +6672,38 @@ namespace GakumasMod::Runtime {
             }
 
             size_t restoredCount = 0;
-            for (const auto& [renderer, patch] : matches) {
-                if (patch->requiresActorRebuild || (patch->wholePrefab &&
-                    (!IsNativeObjectAlive(patch->originalMesh) ||
-                     std::any_of(patch->originalMaterials.begin(),patch->originalMaterials.end(),
-                        [](void* mat){return mat && !IsNativeObjectAlive(mat);}) ||
-                     (!patch->originalRootBoneName.empty() &&
-                        !FindTransformByName(GetHierarchyRoot(renderer),patch->originalRootBoneName))))) {
+            for (const auto& patch:patches) {
+                if (!patch.nativePrefab) continue;
+                for (auto r:liveRendererSet) {
+                    if (r==patch.patchedRenderer || seenRenderers.contains(r) ||
+                        GetSkinnedMeshRendererSharedMesh(r)!=patch.patchedMesh) continue;
                     needsRebuild=true;
-                    RememberRendererPatch(*patch);
-                    continue;
+                    RememberRendererPatch(patch);
+                    Log::WarnFmt("[ModAsset] Native reload mod=%s reason=unmatched-renderer",modId.c_str());
+                    break;
+                }
+            }
+            for (const auto& [renderer, patch] : matches) {
+                if (patch->nativePrefab) {
+                    const char* reason=nullptr;
+                    if (patch->requiresActorRebuild) reason="renderer-count";
+                    else if (!IsNativeObjectAlive(patch->originalMesh)) reason="expired-mesh";
+                    else if (std::any_of(patch->originalMaterials.begin(),patch->originalMaterials.end(),
+                        [](void* mat){return mat && !IsNativeObjectAlive(mat);})) reason="expired-material";
+                    else if (!patch->originalRootBoneName.empty() &&
+                        !FindTransformByName(GetHierarchyRoot(renderer),patch->originalRootBoneName)) reason="missing-root";
+                    if (reason) {
+                        Log::WarnFmt("[ModAsset] Native reload mod=%s reason=%s",modId.c_str(),reason);
+                        needsRebuild=true;
+                        RememberRendererPatch(*patch);
+                        continue;
+                    }
                 }
                 const auto restoredBones = BuildRestoredBoneArray(renderer, *patch);
                 const auto restoredMaterials = BuildRestoredMaterialArray(*patch);
                 if (!restoredBones || !restoredMaterials) {
                     if (patch->nativePrefab) {
+                        Log::WarnFmt("[ModAsset] Native reload mod=%s reason=restore-arrays",modId.c_str());
                         needsRebuild=true;
                         RememberRendererPatch(*patch);
                     }
@@ -6756,7 +6791,6 @@ namespace GakumasMod::Runtime {
                     && GetSkinnedMeshRendererSharedMesh(target) == patch->patchedMesh;
                 if (!patch->nativePrefab) ReleaseRuntimeMeshClone(patch->patchedMesh);
 
-                ++restoredCount;
                 // What the renderer actually looks like AFTER the restore.  "Hot-restored"
                 // alone says the code ran, not that the renderer is whole again — and the
                 // first actor rebuilt after OFF came back with no body at all, with zero log
@@ -6766,6 +6800,15 @@ namespace GakumasMod::Runtime {
                 const auto boneArrayAfter = GetSkinnedMeshRendererBones(renderer);
                 const auto slotsAfter = reinterpret_cast<UnityArray<void*>*>(
                     GetRendererSharedMaterials(renderer));
+                if (patch->nativePrefab && (GetSkinnedMeshRendererSharedMesh(renderer)!=patch->originalMesh ||
+                    !boneArrayAfter || boneArrayAfter->max_length!=patch->originalBoneNames.size() ||
+                    !slotsAfter || slotsAfter->max_length!=patch->originalMaterials.size())) {
+                    needsRebuild=true;
+                    RememberRendererPatch(*patch);
+                    Log::WarnFmt("[ModAsset] Native reload mod=%s reason=restore-readback",modId.c_str());
+                    continue;
+                }
+                ++restoredCount;
                 Log::WarnFmt(
                     "[ModAsset] Hot-restored renderer: mod=%s source=%s renderer=%s mesh=%s isPatchTarget=%d wasWearingOurArray=%d targetHeldClone=%d bones=%zu expectedBones=%zu slots=%zu expectedSlots=%zu root=%s",
                     modId.c_str(),
@@ -9966,12 +10009,11 @@ namespace GakumasMod::Runtime {
         }
     }
 
-    static thread_local std::string pendingActorReload;
     bool NeedsActorReload(const std::string& modId) {
         return !modId.empty() && pendingActorReload==modId;
     }
 
-    bool VerifyActorReload(const std::string& modId, bool enabled) {
+    static bool CheckActorMeshes(const std::string& modId, bool enabled, bool detectOriginal) {
         auto klass=Il2cppUtils::GetClass("UnityEngine.CoreModule.dll","UnityEngine","SkinnedMeshRenderer");
         if (!klass || modId.empty()) return false;
         std::unordered_set<void*> expected, replaced;
@@ -9979,6 +10021,8 @@ namespace GakumasMod::Runtime {
             std::lock_guard lock(g_reversiblePatchMutex);
             for (const auto& p:g_reversibleRendererPatches)
                 if (p.modId==modId && p.nativePrefab && p.patchedMesh) replaced.insert(p.patchedMesh);
+            for (const auto& item:suspendedNative)
+                if (item->undo.modId==modId) replaced.insert(item->undo.patchedMesh);
             if (auto it=g_reapplyRendererIdentities.find(modId);it!=g_reapplyRendererIdentities.end())
                 for (const auto& id:it->second)
                     if (id.originalMesh) expected.insert(id.originalMesh);
@@ -9987,13 +10031,19 @@ namespace GakumasMod::Runtime {
         for (auto r:klass->FindObjectsByType<void*>()) {
             if (!IsNativeObjectAlive(r)) continue;
             auto mesh=GetSkinnedMeshRendererSharedMesh(r);
+            if (!mesh) continue;
             original+=expected.contains(mesh);
             patched+=replaced.contains(mesh);
         }
-        const bool ok=enabled ? patched>0 : original>0 && patched==0;
+        if (detectOriginal) return original>0;
+        const bool ok=enabled ? patched>0 && original==0 : original>0 && patched==0;
         Log::InfoFmt("[ModAsset] Actor reload verified=%d mod=%s enabled=%d original=%zu patched=%zu",
             ok,modId.c_str(),enabled,original,patched);
         return ok;
+    }
+
+    bool VerifyActorReload(const std::string& modId, bool enabled) {
+        return CheckActorMeshes(modId,enabled,false);
     }
 
     GmrResult SetSessionModEnabled(const char* modIdUtf8, const uint8_t enabled) {
@@ -10033,7 +10083,8 @@ namespace GakumasMod::Runtime {
                 if (!reappliedSources.emplace(sourceKey).second) continue;
                 if (FindLocalModAssetReplacement(replacement->sourceName)!=replacement) continue;
                 const auto applied = ReapplyLiveModInstances(*replacement);
-                if (!applied && replacement->replaceWholeObject && !CollectLiveReapplyTargets(*replacement).empty())
+                if (replacement->replaceWholeObject && ((!applied && !CollectLiveReapplyTargets(*replacement).empty())
+                    || CheckActorMeshes(modIdUtf8,false,true)))
                     pendingActorReload=modIdUtf8;
                 affectedInstances += applied;
                 if (applied == 0
