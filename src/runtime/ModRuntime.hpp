@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ModRuntimeApi.h"
+#include <string>
 
 namespace GakumasMod::Runtime {
     bool Initialize();
@@ -9,4 +10,6 @@ namespace GakumasMod::Runtime {
     // Logs what is currently attached to every patched renderer.  Info level,
     // main thread only.
     void AuditLivePatches(const char* reason);
+    bool NeedsActorReload(const std::string& modId);
+    bool VerifyActorReload(const std::string& modId, bool enabled);
 }

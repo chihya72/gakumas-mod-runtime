@@ -177,7 +177,8 @@ class RuntimeSourceContractTest(unittest.TestCase):
         self.assertIn("ReapplyLiveModInstances(*replacement)", toggle)
         self.assertIn("QueuePendingLiveReapply", toggle)
         self.assertIn("ClearPendingLiveReappliesForMod", toggle)
-        self.assertIn("RestoreLiveModInstances(modIdUtf8)", toggle)
+        self.assertIn("RestoreLiveModInstances(modIdUtf8,needsRebuild)", toggle)
+        self.assertIn("if (needsRebuild) pendingActorReload=modIdUtf8", toggle)
         self.assertNotIn("existing instances refresh after asset reload", toggle)
 
         restore = source[

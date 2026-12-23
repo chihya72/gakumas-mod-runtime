@@ -1200,6 +1200,8 @@ namespace GakumasModManager {
             if (!text || !footerClass || !title || !toggle || !nativeCanvas || !rebuild) return;
             g_nativeText=ManagedTypeOf(text);
     uiApi.sceneType=ManagedTypeOf(assembly->Get("OutGameScenePresenter","Campus.OutGame"));
+    if (auto home=assembly->Get("Home3DManager","Campus.OutGame"))
+        uiApi.homeManager=home->address;
     if (auto fades=assembly->Get("CanvasGroupExtensions","Campus.Common.Extensions"))
         uiApi.fade=FindMethodInClass(fades->address,"DOFadeBlocking",3);
     auto cancel=FindClassAcrossAssemblies("CancellationTokenSource","System.Threading",{UnityResolve::Get("mscorlib.dll")});
@@ -1420,7 +1422,7 @@ namespace GakumasModManager {
             if (Install(g_menuPresenter->Get<UnityResolve::Method>("SetEvent"),
                     reinterpret_cast<void*>(&SetEventHook),
                     reinterpret_cast<void**>(&g_setEventOriginal), "MenuPresenter.SetEvent"))
-                Log("Mod menu: RC5 native4 async controls installed.");
+                Log("Mod menu: RC5 native5 async controls installed.");
         }
     }
 

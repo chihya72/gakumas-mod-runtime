@@ -2,7 +2,7 @@
 // from an active settings screen. The instance root stays inactive until
 // the configuration pages have been removed and both data sets are bound.
 struct NativeUi {
-    void *image{}, *blur{}, *glass{}, *sceneType{}, *cancelClass{}, *gameClass{}, *gameType{}, *rect{}, *tab{}, *page{}, *tabButton{}, *group{},
+    void *homeManager{}, *image{}, *blur{}, *glass{}, *sceneType{}, *cancelClass{}, *gameClass{}, *gameType{}, *rect{}, *tab{}, *page{}, *tabButton{}, *group{},
         *toggle{}, *button{}, *canvas{}, *title{}, *transition{}, *canvasGroup{};
     const void *fade{}, *load{}, *add{}, *setParent{}, *child{}, *count{}, *setName{},
         *setTitle{}, *getPosition{}, *getPivot{}, *getRect{}, *layout{}, *switchSet{}, *switchDisabled{};
@@ -14,6 +14,9 @@ struct NativeView {
     std::vector<void*> handles;
     void *page[2]{}, *scene{}, *origin{}, *cancel{}, *awaiter{}, *gate{};
     enum Phase { Construct, Initializing, Opening, Interactive, Returning, GoingHome } phase{};
+    void *reloadTask{}, *homeManager{};
+    int situation{};
+    ModToggleBinding* reloading{};
     ULONGLONG deadline{};
     void *emptyTitle[2]{}, *emptyDetail[2]{};
     int firstLayoutFrames{};
@@ -609,6 +612,90 @@ void LeaveNative(NativeView::Action action) {
     v.deadline=GetTickCount64()+(v.phase==NativeView::GoingHome ? 450 : 2000);
 }
 
+// A vanilla actor has no graft skeleton. Only the game's scene owner
+// can replace that actor. Do not edit actor dictionaries or call save APIs.
+void ReloadStatus(ModToggleBinding& row,const char* status) {
+    SetCampusText(row.statusText,RowDetailText(row.detailPrefix,status),"actor reload status");
+    LogF("Mod menu: actor refresh mod=%s status=%s",row.modId.c_str(),status);
+}
+
+void RequestActorReload(ModToggleBinding& row) {
+    auto& v=g_view;
+    ReloadStatus(row,"已保存，请重新进入换装");
+    if (v.reloading || !Alive(v.origin)) return;
+    auto screen=ClassNameOf(v.origin);
+    void* token=nullptr;
+    void* task=nullptr;
+    if (!std::strcmp(screen,"HomeTopScreenPresenter") && uiApi.homeManager) {
+        auto manager=Call(FindMethodInClass(uiApi.homeManager,"get_Instance",0),nullptr,{},"home manager");
+        auto layout=Get(manager,"get_SceneLayout");
+        bool busy=true, alive=false;
+        if (!layout || !Number(layout,"get_CurrentType",v.situation) || !v.situation ||
+            !CallValue(FindMethodOnObject(manager,"get_IsWaitTransitionMotion",0),manager,{},"home motion",busy) || busy ||
+            !CallValue(FindMethodOnObject(manager,"IsActorAlive",1),manager,{&v.situation},"home actor",alive) || !alive) return;
+        auto load=FindMethodOnObject(manager,"TryLoadActorAsync",2);
+        if (!CompiledBodyOf(load) || !CompiledBodyOf(FindMethodOnObject(manager,"ResetCurrentSituationType",0))) return;
+        v.homeManager=Hold(manager);
+        if (!v.homeManager) return;
+        Run(manager,"TryCancelTapReactionCancellationToken");
+        if (!Run(manager,"DestroyActor",{&v.situation})) return;
+        task=Call(load,manager,{&v.situation,&token},"recreate current home actor");
+    } else if (!std::strcmp(screen,"CostumeSelectScreenPresenter")) {
+        auto controller=Ref(v.origin,"_costume3DController");
+        bool busy=true;
+        if (!controller || !CallValue(FindMethodOnObject(controller,"get_IsChangeCostume",0),
+            controller,{},"costume motion",busy) || busy) return;
+        auto bodyId=ManagedStringValue(controller,FindMethodOnObject(controller,"get_CurrentActorBodyCostumeId",0),"body id");
+        auto headId=ManagedStringValue(controller,FindMethodOnObject(controller,"get_CurrentActorHeadCostumeId",0),"head id");
+        if (bodyId.empty() || headId.empty()) return;
+        auto catalog=LoadMasterCatalog();
+        void *body=nullptr,*head=nullptr;
+        for (auto o:catalog.costumes)
+            if (ManagedStringValue(o,g_costumeGetId,"body key")==bodyId) { body=o; break; }
+        for (auto o:catalog.costumeHeads)
+            if (ManagedStringValue(o,g_costumeHeadGetId,"head key")==headId) { head=o; break; }
+        if (!body || !head) return;
+        bool idle=true;
+        task=Call(FindMethodOnObject(controller,"CreateActorAsync",4),controller,
+            {body,head,&idle,&token},"recreate current preview actor");
+    } else {
+        LogF("Mod menu: deferred actor reload on %s",screen);
+        return;
+    }
+    if (!task || std::strcmp(ClassNameOf(task),"UniTask")) return;
+    v.reloadTask=Hold(Call(FindMethodOnObject(task,"GetAwaiter",0),g_objectUnbox(task),{},"reload awaiter"));
+    if (!v.reloadTask) return;
+    v.reloading=&row;
+    v.deadline=GetTickCount64()+15000;
+    bool input=false;
+    Run(v.gate,"set_interactable",{&input});
+    ReloadStatus(row,"正在重新加载角色");
+}
+
+void PollActorReload() {
+    auto& v=g_view;
+    auto a=v.reloadTask;
+    bool done=false,ok=false;
+    if (CallValue(FindMethodOnObject(a,"get_IsCompleted",0),g_objectUnbox(a),{},"actor task",done) &&
+        !done && GetTickCount64()<v.deadline) return;
+    if (done) Call(FindMethodOnObject(a,"GetResult",0),g_objectUnbox(a),{},"actor task result",&ok);
+    if (ok && v.homeManager) {
+        int current{};
+        bool alive=false;
+        ok=Number(Get(v.homeManager,"get_SceneLayout"),"get_CurrentType",current) &&
+           current==v.situation && CallValue(FindMethodOnObject(v.homeManager,"IsActorAlive",1),
+             v.homeManager,{&current},"reloaded actor alive",alive) && alive &&
+           Run(v.homeManager,"ResetCurrentSituationType");
+    }
+    ok=ok && GakumasMod::Runtime::VerifyActorReload(v.reloading->modId,v.reloading->enabled);
+    ReloadStatus(*v.reloading,ok ? "角色网格已更新" : "未确认生效，请重新进入换装");
+    GakumasMod::Runtime::AuditLivePatches("after actor reload");
+    v.homeManager=v.reloadTask=nullptr;
+    v.reloading=nullptr;
+    bool input=true;
+    Run(v.gate,"set_interactable",{&input});
+}
+
 void ProcessManager() {
     auto& v=g_view;
     if (!v.root) return;
@@ -622,6 +709,7 @@ void ProcessManager() {
             CloseManager();
             return;
         }
+        if (v.reloading) { PollActorReload(); return; }
         if (v.phase==NativeView::Returning || v.phase==NativeView::GoingHome) {
             if (v.phase==NativeView::Returning && MenuVisible()) CloseManager();
             else if (GetTickCount64()>=v.deadline) {
@@ -677,7 +765,8 @@ void ProcessManager() {
         bool actual{};
         if (CallValue(FindMethodOnObject(b.toggle,"get_IsOn",0),b.toggle,{},"native click result",actual)
             && actual==b.enabled) continue;
-        HandleModToggle(&b);
+        if (HandleModToggle(&b) && GakumasMod::Runtime::NeedsActorReload(b.modId))
+            RequestActorReload(b);
     }
     for (auto& b:g_toggleBindings) {
         if (!b.visualRefreshPending) continue;
@@ -719,7 +808,7 @@ void UNITY_CALLING_CONVENTION PressHook(void* self, void* method) {
     }
     auto& v=g_view;
     if (g_pressOriginal) g_pressOriginal(self,method);
-    if (!self || !v.ready || v.phase!=NativeView::Interactive) return;
+    if (!self || v.reloading || !v.ready || v.phase!=NativeView::Interactive) return;
     if (self==v.back) v.action=NativeView::Back;
     else if (self==v.home) v.action=NativeView::Home;
     else if (self==v.menu) v.action=NativeView::Menu;
