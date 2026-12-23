@@ -170,13 +170,11 @@ void ApplyEnvelope(void* renderer, const RendererEnvelope& old, void* mesh) {
         }
     }
     void* args[]{box.data()};
-    const bool ok = GmiCall(setter,renderer,args);
-    Log::InfoFmt("[GmiBounds] %s applied=%d extents=%.3f/%.3f/%.3f",
-        mesh ? "expand" : "restore",ok,box[3],box[4],box[5]);
+    if (!GmiCall(setter,renderer,args)) Log::Warn("[GmiBounds] Renderer bounds update failed.");
 }
 
 bool GmiBindActorRamp(void* renderer, void* block, bool material = false,
-        void* layer = nullptr, bool report = false) {
+        void* layer = nullptr) {
     static auto setTexture = GmiMethod("MaterialPropertyBlock", "SetTexture", { "Int32", "Texture" });
     static auto setFloat = GmiMethod("MaterialPropertyBlock", "SetFloat", { "Int32", "Single" });
     static auto hasProperty = GmiMethod("Material", "HasProperty", { "Int32" });
@@ -260,17 +258,6 @@ bool GmiBindActorRamp(void* renderer, void* block, bool material = false,
     int readyId = GetShaderPropertyId("_GmiRampAddReady");
     void* readyArgs[]{&readyId,&addReady};
     if (!GmiCall(writeFloat,block,readyArgs)) return false;
-    if (report) {
-        static auto find=GmiMethod("Material","FindPass",{"String"});
-        auto pass=[&](const char* name) {
-            int index=-1;
-            void* query[]{Il2cppString::New(name)};
-            return GmiValue(find,layer,query,index)?index:-1;
-        };
-        Log::InfoFmt("[GmiLighting] renderer=%p layer=%p hostSlot=%d actor=%.1f ramp=%d add=%d availablePassIndex_shadow=%d motion=%d outline=%d",
-            renderer,layer,slot,actorIndex,int(ready),int(addReady),pass("GmiShadowCaster"),
-            pass("GmiVelocity"),pass("GmiOutline"));
-    }
     int id = GetShaderPropertyId("_GmiActorRampReady");
     void* args[]{ &id, &ready };
     return GmiCall(writeFloat, block, args);
@@ -366,23 +353,7 @@ void DrawGmiBakedTransparency(void* post, void* cmd, void* source) {
         "UnityEngine.Rendering", "Unity.RenderPipelines.Core.Runtime.dll");
     static auto getWidth = GmiMethod("Texture", "get_width");
     static auto getHeight = GmiMethod("Texture", "get_height");
-    static auto getFormat = GmiMethod("RenderTexture", "get_graphicsFormat");
     static int lastLoggedFrame = -1000;
-    static bool methodsLogged = false;
-    if (!methodsLogged) {
-        methodsLogged = true;
-        Log::InfoFmt("[GmiBaked] API bake=%d drawMesh=%d gpuProjection=%d setMatrix=%d setRT=%d",
-            GmiMethod("SkinnedMeshRenderer", "BakeMesh", { "Mesh", "Boolean" }) != nullptr,
-            drawMesh != nullptr, gpuProjection != nullptr, setMatrix != nullptr, setRT != nullptr);
-        // 崩溃栈只给 GameAssembly 内的绝对地址；这里把我们会调的几个方法的 RVA 打出来，对号用。
-        const auto base = reinterpret_cast<std::uintptr_t>(GetModuleHandleA("GameAssembly.dll"));
-        auto rva = [base](UnityResolve::Method* method) -> unsigned long long {
-            return method && base ? reinterpret_cast<std::uintptr_t>(method->function) - base : 0; };
-        Log::InfoFmt("[GmiBaked] RVA bake=%llx drawMesh=%llx execute=%llx findPass=%llx bakeMeshGetSharedMesh=%llx",
-            rva(GmiMethod("SkinnedMeshRenderer", "BakeMesh", { "Mesh", "Boolean" })), rva(drawMesh),
-            rva(FindMethodExact("UnityEngine.CoreModule.dll", "UnityEngine.Rendering", "ScriptableRenderContext", "ExecuteCommandBuffer", { "CommandBuffer" })),
-            rva(findPass), rva(GmiMethod("SkinnedMeshRenderer", "get_sharedMesh")));
-    }
     int frame = 0;
     if (!GmiValue(getFrame, nullptr, nullptr, frame)) return;
     GmiRefreshLiveDraws(frame);
@@ -402,15 +373,6 @@ void DrawGmiBakedTransparency(void* post, void* cmd, void* source) {
         }
         return;
     }
-    if (frame - lastLoggedFrame >= 300) {
-        for (const char* field : { "m_Depth", "m_MotionVectors" }) {
-            auto tex = GmiPostTexture(post, field);
-            int w = 0, h = 0, format = 0;
-            if (tex) { GmiValue(getWidth, tex, nullptr, w); GmiValue(getHeight, tex, nullptr, h); GmiValue(getFormat, tex, nullptr, format); }
-            Log::InfoFmt("[GmiBaked] %s=%p name=%s size=%dx%d graphicsFormat=%d",
-                field, tex, tex ? GetUnityObjectNameString(tex).c_str() : "null", w, h, format);
-        }
-    }
     GmiMatrix view{}, projection{}, gpu{};
     std::memcpy(view.data(), g_pipelineView, sizeof(view));
     std::memcpy(projection.data(), g_pipelineProj, sizeof(projection));
@@ -422,43 +384,36 @@ void DrawGmiBakedTransparency(void* post, void* cmd, void* source) {
     void* rtArgs[]{ cmd, source, &clear, &mip, &face, &slice };
     if (!GmiCall(setRT, nullptr, rtArgs)) return;
     const GmiMatrix identity{ 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
-    const auto start = std::chrono::steady_clock::now();
-    int count = 0;
-    const bool logFrame = frame - lastLoggedFrame >= 300;
     void* readyRenderer=nullptr;
-    auto skipped = [&](const GmiAfterDofDraw& item, const char* reason) {
-        if (logFrame) Log::InfoFmt("[GmiBaked] skip renderer=%p slot=%d reason=%s",
-            GmiHandleTarget(item.renderer), item.submesh, reason);
-    };
     for (const auto& item : g_gmiLiveDraws) {
         void* renderer = GmiHandleTarget(item.renderer);
         void* material = GmiHandleTarget(item.material);
-        if (!IsNativeObjectAlive(renderer) || !IsNativeObjectAlive(material)) { skipped(item, "destroyed"); continue; }
-        if (frame - item.firstSeen < GMI_SETTLE_FRAMES) { skipped(item, "settling"); continue; }
+        if (!IsNativeObjectAlive(renderer) || !IsNativeObjectAlive(material)) continue;
+        if (frame - item.firstSeen < GMI_SETTLE_FRAMES) continue;
         if (renderer!=readyRenderer) {
-            if (!GmiRendererReady(renderer)) { skipped(item, "skin-not-ready"); continue; }
+            if (!GmiRendererReady(renderer)) continue;
             readyRenderer=renderer;
         }
         int enabledId = GetShaderPropertyId("_GmiBakedAfterDof");
         void* floatArgs[]{ &enabledId };
         float enabled = 0;
-        if (!GmiValue(getFloat, material, floatArgs, enabled) || enabled < 0.5f) { skipped(item, "material-disabled"); continue; }
+        if (!GmiValue(getFloat, material, floatArgs, enabled) || enabled < 0.5f) continue;
         bool rendererEnabled = false, active = false;
         void* go = nullptr;
         if (!GmiValue(getEnabled, renderer, nullptr, rendererEnabled) || !rendererEnabled
             || !GmiCall(getGo, renderer, nullptr, &go) || !go
-            || !GmiValue(getActive, go, nullptr, active) || !active) { skipped(item, "renderer-inactive"); continue; }
+            || !GmiValue(getActive, go, nullptr, active) || !active) continue;
         // Prefab entries, disabled mods, and retired material instances must not draw.
         const auto materials = reinterpret_cast<UnityArray<void*>*>(GetRendererSharedMaterials(renderer));
         if (!materials || item.submesh < 0 || item.submesh >= materials->max_length
-            || materials->At(item.submesh) != material) { skipped(item, "material-replaced"); continue; }
+            || materials->At(item.submesh) != material) continue;
         void* transform = nullptr;
         GmiMatrix world{};
         if (!GmiCall(getTransform, renderer, nullptr, &transform) || !transform
-            || !GmiValue(getWorld, transform, nullptr, world)) { skipped(item, "transform"); continue; }
+            || !GmiValue(getWorld, transform, nullptr, world)) continue;
         void* mesh = GmiBake(renderer, frame);
         void* block = GmiBlock(material);
-        if (!mesh || !block) { skipped(item, "bake-or-property-block"); continue; }
+        if (!mesh || !block) continue;
         auto mvp = GmiMultiply(vp, world);
         auto mv = GmiMultiply(view, world);
         auto matrix = [&](const char* name, GmiMatrix& value) {
@@ -470,8 +425,7 @@ void DrawGmiBakedTransparency(void* post, void* cmd, void* source) {
             return GmiCall(setVector, block, args);
         };
         if (!matrix("_GmiMVP", mvp) || !matrix("_GmiMV", mv) || !matrix("_GmiModel", world)
-            || !matrix("_GmiLightingView", view) || !GmiBindActorRamp(renderer, block, false, material,
-                logFrame || frame-item.firstSeen==GMI_SETTLE_FRAMES)) continue;
+            || !matrix("_GmiLightingView", view) || !GmiBindActorRamp(renderer, block, false, material)) continue;
         if (!vector("_GmiViewport", { float(width), float(height), 0.0f, diagnostic ? 1.0f : 0.0f })
             || !vector("_GmiDepthProjection", { gpu[10], gpu[14], gpu[11], gpu[15] })
             || !vector("_GmiDepthSettings", { 1.0f /*encoded*/, 0.005f /*epsilon*/, depth ? 1.0f : 0.0f, 0.0f })) continue;
@@ -481,21 +435,17 @@ void DrawGmiBakedTransparency(void* post, void* cmd, void* source) {
         }
         auto name = Il2cppString::New("GmiBakedAfterDof"); void* passArgs[]{ name };
         int pass = -1;
-        if (!GmiValue(findPass, material, passArgs, pass) || pass < 0) { skipped(item, "missing-pass"); continue; }
+        if (!GmiValue(findPass, material, passArgs, pass) || pass < 0) {
+            static int lastMissingPass = -1000;
+            if (frame - lastMissingPass >= 300) {
+                lastMissingPass = frame;
+                Log::ErrorFmt("[GmiBaked] Missing GmiBakedAfterDof pass: material=%s slot=%d",
+                    GetUnityObjectNameString(material).c_str(), item.submesh);
+            }
+            continue;
+        }
         int submesh = item.submesh;
         void* drawArgs[]{ mesh, const_cast<float*>(identity.data()), material, &submesh, &pass, block };
-        if (GmiCall(drawMesh, cmd, drawArgs)) {
-            ++count;
-            if (logFrame || frame-item.firstSeen==GMI_SETTLE_FRAMES)
-                Log::InfoFmt("[GmiSubmit] frame=%d pass=GmiBakedAfterDof index=%d renderer=%p name=%s slot=%d",
-                    frame,pass,renderer,GetUnityObjectNameString(renderer).c_str(),submesh);
-        } else skipped(item,"DrawMesh");
-    }
-    if (frame - lastLoggedFrame >= 300) {
-        lastLoggedFrame = frame;
-        const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-        Log::InfoFmt("[GmiBaked] frame=%d camera=%s draws=%d cpuBakeAndSubmitMs=%.3f depth=%s target=%dx%d diagnostic=%d",
-            frame, GetUnityObjectNameString(g_currentCamera).c_str(), count, ms, depthField.c_str(), width, height, diagnostic);
-        Log::InfoFmt("[GmiBaked] debugPrefabSlots=%zu liveSceneSlots=%zu", g_afterDofDraws.size(), g_gmiLiveDraws.size());
+        GmiCall(drawMesh, cmd, drawArgs);
     }
 }

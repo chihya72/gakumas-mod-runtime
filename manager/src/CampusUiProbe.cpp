@@ -227,8 +227,6 @@ namespace GakumasModManager {
             for (const auto candidate : preferred) {
                 if (!candidate) continue;
                 if (const auto found = candidate->Get(className, namespaze)) {
-                    LogF("Mod menu: resolved %s.%s in %s.",
-                         namespaze, className, candidate->name.c_str());
                     return found;
                 }
             }
@@ -238,8 +236,6 @@ namespace GakumasModManager {
                     continue;
                 }
                 if (const auto found = candidate->Get(className, namespaze)) {
-                    LogF("Mod menu: resolved %s.%s in %s (fallback scan).",
-                         namespaze, className, candidate->name.c_str());
                     return found;
                 }
             }
@@ -456,8 +452,6 @@ namespace GakumasModManager {
                 "CostumeHeadMaster.GetAllWithSortByKey");
             catalog.costumes = ReadManagedList(costumes, "Costume Master list");
             catalog.costumeHeads = ReadManagedList(costumeHeads, "CostumeHead Master list");
-            LogF("Mod menu: game target catalog costumes=%zu heads=%zu.",
-                 catalog.costumes.size(), catalog.costumeHeads.size());
             return catalog;
         }
 
@@ -523,11 +517,6 @@ namespace GakumasModManager {
                 if ((!targetKey.empty() && normalizedId == targetKey)
                     || (!targetKey.empty() && normalizedHairAssetId == targetKey)) {
                     matchedHead = head;
-                    LogF(
-                        "Mod menu: hair target resolved target=%s head=%s hairAsset=%s.",
-                        targetKey.c_str(),
-                        id.c_str(),
-                        hairAssetId.c_str());
                     break;
                 }
                 if (!characterKey.empty() && nearbyCandidateCount < 8
@@ -607,10 +596,8 @@ namespace GakumasModManager {
 
         std::vector<ThumbnailTemplateCandidate> CollectThumbnailTemplateCandidates(
             void* managedType,
-            const char* label,
-            std::size_t& ownedCandidatesSkipped) {
+            const char* label) {
             std::vector<ThumbnailTemplateCandidate> result;
-            ownedCandidatesSkipped = 0;
             if (!managedType || !g_resourcesFindObjectsOfTypeAll) return result;
 
             const auto candidates = static_cast<ManagedArray*>(Call(
@@ -626,7 +613,6 @@ namespace GakumasModManager {
                 const auto source = candidates->items[index];
                 if (!source) continue;
                 if (g_ownedThumbnailComponents.contains(source)) {
-                    ++ownedCandidatesSkipped;
                     continue;
                 }
                 const auto sourceObject = Call(
@@ -719,11 +705,9 @@ namespace GakumasModManager {
                 || !g_commonCostumeThumbnailSet || !g_resourcesFindObjectsOfTypeAll) {
                 return false;
             }
-            std::size_t ownedCandidatesSkipped = 0;
             const auto candidates = CollectThumbnailTemplateCandidates(
                 g_commonCostumeThumbnailType,
-                "Resources.FindObjectsOfTypeAll(CostumeThumbnailView)",
-                ownedCandidatesSkipped);
+                "Resources.FindObjectsOfTypeAll(CostumeThumbnailView)");
             for (const auto& candidate : candidates) {
                 const auto source = candidate.component;
                 const auto sourceObject = candidate.gameObject;
@@ -787,20 +771,7 @@ namespace GakumasModManager {
 
                 ConfigureThumbnailRect(rect);
                 RestoreThumbnailInteraction(clone);
-                LogF(
-                    "Mod menu: official costume thumbnail attached source=%s object=%p active=%d sourceSize=%.1fx%.1f skippedOwned=%zu.",
-                    ClassNameOf(source),
-                    source,
-                    candidate.activeInHierarchy ? 1 : 0,
-                    candidate.size.x,
-                    candidate.size.y,
-                    ownedCandidatesSkipped);
                 return true;
-            }
-            if (ownedCandidatesSkipped > 0) {
-                LogF(
-                    "Mod menu: skipped %zu manager-owned costume thumbnail template candidates.",
-                    ownedCandidatesSkipped);
             }
             return false;
         }
@@ -809,23 +780,18 @@ namespace GakumasModManager {
             RuntimeClient runtime;
             std::string jsonText;
             if (!runtime.Connect() || !runtime.GetModsJson(jsonText)) {
-                Log("Mod menu: Runtime snapshot refresh failed.");
+                LogError("Mod menu: Runtime snapshot refresh failed.");
                 return false;
             }
 
             RuntimeModSnapshot snapshot;
             std::string parseError;
             if (!ParseRuntimeModSnapshot(jsonText, snapshot, parseError)) {
-                LogF("Mod menu: Runtime snapshot parse failed: %s", parseError.c_str());
+                LogErrorF("Mod menu: Runtime snapshot parse failed: %s", parseError.c_str());
                 return false;
             }
 
             model = BuildModPresentationModel(snapshot);
-            LogF("Mod menu: presentation refreshed mods=%zu costume=%zu hair=%zu invalid=%zu.",
-                 model.totalModCount,
-                 model.costumeMods.size(),
-                 model.hairMods.size(),
-                 model.invalidModCount);
             return true;
         }
 
@@ -889,7 +855,6 @@ namespace GakumasModManager {
                 LogError("Mod menu: MenuView._subButtons is null; entry not injected.");
                 return nullptr;
             }
-            LogF("Mod menu: step 2 view=%s dictionary=%s", ClassNameOf(view), ClassNameOf(dictionary));
 
             g_injectStep.store(3);
             std::int32_t templateType = kTemplateButtonType;
@@ -899,7 +864,6 @@ namespace GakumasModManager {
                 LogError("Mod menu: no template sub button; entry not injected.");
                 return nullptr;
             }
-            LogF("Mod menu: step 3 template=%s", ClassNameOf(templateButton));
             const auto templateCampusButton = ReadReferenceField(templateButton, g_buttonField);
             if (!templateCampusButton) {
                 LogError("Mod menu: template has no CampusButton; entry not injected.");
@@ -917,7 +881,6 @@ namespace GakumasModManager {
                 LogError("Mod menu: sub button parent not found; entry not injected.");
                 return nullptr;
             }
-            LogF("Mod menu: step 5 parent=%s", ClassNameOf(parent));
 
             // Object.Instantiate has several two-argument overloads, so go
             // straight to the uniquely named internal the parented overload
@@ -932,7 +895,6 @@ namespace GakumasModManager {
                 LogError("Mod menu: clone returned null; entry not injected.");
                 return nullptr;
             }
-            LogF("Mod menu: step 6 clone=%s", ClassNameOf(clone));
 
             // Registering the clone in MenuView._subButtons so the game's own
             // SetEvent would wire it turned out to be a dead end: every insertion
@@ -958,7 +920,6 @@ namespace GakumasModManager {
             }
 
             g_entries.push_back({view, button, handle, ownerHandle});
-            LogF("Mod menu: entry injected into %s.", ClassNameOf(view));
             return clone;
         }
 
@@ -1069,7 +1030,7 @@ namespace GakumasModManager {
                         binding->detailPrefix,
                         "写入失败（错误 " + std::to_string(result) + "）"),
                     "set Mod write error");
-                LogF("Mod menu: setModEnabled failed mod=%s enabled=%d result=%u.",
+                LogErrorF("Mod menu: setModEnabled failed mod=%s enabled=%d result=%u.",
                      binding->modId.c_str(), desired, result);
                 return true;
             }
@@ -1095,7 +1056,6 @@ namespace GakumasModManager {
             }
             LogF("Mod menu: setModEnabled succeeded mod=%s enabled=%d status=%s.",
                  binding->modId.c_str(), displayed, status.c_str());
-            GakumasMod::Runtime::AuditLivePatches("just after toggle");
             return true;
         }
 
@@ -1116,7 +1076,7 @@ namespace GakumasModManager {
             }
             if (MH_CreateHook(target->function, detour, original) != MH_OK
                 || MH_EnableHook(target->function) != MH_OK) {
-                LogF("Mod menu: failed to install the %s hook.", label);
+                LogErrorF("Mod menu: failed to install the %s hook.", label);
                 return false;
             }
             return true;
@@ -1129,7 +1089,7 @@ namespace GakumasModManager {
                 if (!gameAssembly) std::this_thread::sleep_for(std::chrono::milliseconds(100));
             }
             if (!gameAssembly) {
-                Log("Mod menu: GameAssembly.dll was not found.");
+                LogError("Mod menu: GameAssembly.dll was not found.");
                 return;
             }
 
@@ -1401,7 +1361,7 @@ namespace GakumasModManager {
 
             const auto initStatus = MH_Initialize();
             if (initStatus != MH_OK && initStatus != MH_ERROR_ALREADY_INITIALIZED) {
-                Log("Mod menu: MinHook initialization failed.");
+                LogError("Mod menu: MinHook initialization failed.");
                 return;
             }
             if (!Install(eventSystem->Get<UnityResolve::Method>("Update"),
@@ -1413,7 +1373,7 @@ namespace GakumasModManager {
             if (Install(g_menuPresenter->Get<UnityResolve::Method>("SetEvent"),
                     reinterpret_cast<void*>(&SetEventHook),
                     reinterpret_cast<void**>(&g_setEventOriginal), "MenuPresenter.SetEvent"))
-                Log("Mod menu: RC5 native7 async controls installed.");
+            Log("Mod menu: native controls installed.");
         }
     }
 

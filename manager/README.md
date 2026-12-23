@@ -18,8 +18,8 @@
 
 [控件检查工具](tools/check_native_screen.py) 使用 UnityPy 读取本机 DMM 游戏数据，参数为 gakumas_Data 目录。离线检查覆盖资源路径、原生类、开关时间轴和底部栏结构。原生组件的动画、声音和异步回调需要在客户端验收。
 
-将配置的 logLevel 设为 info 后，在 `gakumas-mod\mod-manager.log` 查找 `native view prepared`、`native manager ready`、`native tab selected` 和 `native manager closed`。模型与渲染仍记录在 mod-plugin.log。
+默认 `logLevel` 为 `error`。排查时可临时设为 `info`，重启游戏后在 `gakumas-mod\mod-manager.log` 查找 `ready switches=`、`setModEnabled succeeded` 和 `actor reload verified`。写入失败和角色重载失败会在默认等级记录。界面布局、缩略图绑定和逐次切页不再输出。
 
-在 mod-plugin.log 中，`hotInstances` 表示直接更新的实例数，`sameActor` 表示在原角色上恢复的实例数。两者为零时先确认是否穿戴目标，再查 `Actor reload verified=1` 判断异步重建是否通过网格检查。仅凭开关保存成功无法确认画面已切换。
+在 `gakumas-mod\mod-plugin.log` 中，`hotInstances` 表示直接更新的实例数，`sameActor` 表示在原角色上恢复的实例数。两者为零时先确认是否穿戴目标，再查管理器日志判断异步重建是否通过网格检查。仅凭开关保存成功无法确认画面已切换。皮肤 Ramp 的实际修复、恢复和失败会在默认等级记录，正常同步不记为修复。
 
 具体步骤见 [UI 验收](docs/UI_FLOW.md)。

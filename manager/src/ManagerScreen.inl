@@ -358,7 +358,6 @@ void CloseManager() {
     g_ownedThumbnailComponents.clear();
     for(auto h:v.handles) UnityResolve::Invoke<void>("il2cpp_gchandle_free",h);
     v={};
-    Log("Mod menu: native manager closed.");
 }
 
 bool InHierarchy(void* component) {
@@ -429,7 +428,6 @@ bool BuildManager() {
     ModPresentationModel model;
     if (!LoadPresentationModel(model)) return false;
     CaptureOrigin();
-    LogF("Mod menu: independent navigation origin=%d",v.origin!=nullptr);
     if (!v.origin || !v.footer || !v.scene) return false;
     auto cancel=UnityResolve::Invoke<void*>("il2cpp_object_new",uiApi.cancelClass);
     if (!cancel || !Run(cancel,".ctor") || !(v.cancel=Hold(cancel))) return false;
@@ -485,7 +483,6 @@ bool BuildManager() {
     if (!BuildRows(0,row,catalog,model.costumeMods) || !BuildRows(1,row,catalog,model.hairMods)) return false;
     v.escapeHeld=(GetKeyState(VK_ESCAPE)&0x8000)!=0;
     v.delay=2; // Unity destroys discarded children at end of frame.
-    LogF("Mod menu: native view prepared tabs=2 rows=%zu originalButtons=%zu",g_toggleBindings.size(),buttons.size());
     return true;
 }
 // These glass components sample the scene beneath our independent canvas.
@@ -523,11 +520,10 @@ bool EnterNativeScreen() {
     }
     auto area=Node(TransformOf(v.bar),"ContentArea");
     auto strip=Node(area,"FooterRoot/FooterTransitionRoot");
-    bool heading=IsolateGlass(Node(TransformOf(v.canvas),"ContentArea/OverlayTitle/Background"),true);
-    bool left=IsolateGlass(Node(strip,"Glass"),false);
-    bool right=IsolateGlass(Node(area,"MenuButtonRoot/MenuButton/ButtonRoot/Glass"),false);
+    IsolateGlass(Node(TransformOf(v.canvas),"ContentArea/OverlayTitle/Background"),true);
+    IsolateGlass(Node(strip,"Glass"),false);
+    IsolateGlass(Node(area,"MenuButtonRoot/MenuButton/ButtonRoot/Glass"),false);
     Call(uiApi.layout,nullptr,{strip},"rebuild private footer layout");
-    LogF("Mod menu: isolated backgrounds title=%d footer=%d menu=%d",heading,left,right);
     return BeginTabTask(NativeView::Initializing);
 }
 
@@ -546,7 +542,6 @@ bool FinishTabs() {
     v.awaiter=nullptr;
     Call(FindMethodOnObject(completed,"GetResult",0),g_objectUnbox(completed),{},"UniTask.GetResult",&ok);
     if (!ok) return false;
-    LogF("Mod menu: native task completed phase=%d",int(v.phase));
     int count{};
     if (!Number(v.tab,"get_TabCount",count) || count!=2 || !Ref(v.tab,"_tabController")) {
         LogErrorF("Mod menu: native tab initialization incomplete count=%d",count);
@@ -589,8 +584,7 @@ bool FinishTabs() {
     v.phase=NativeView::Interactive;
     v.firstLayoutFrames=2;
     v.ready=true;
-    LogF("Mod menu: native manager ready pages=%d switches=%zu footer=1 tabWidth=%.1f",count,g_toggleBindings.size(),width);
-    GakumasMod::Runtime::AuditLivePatches("mod menu opened");
+    LogF("Mod menu: ready switches=%zu",g_toggleBindings.size());
     return true;
 }
 
@@ -598,7 +592,6 @@ void LeaveNative(NativeView::Action action) {
     auto& v=g_view;
     v.action=NativeView::None;
     if (v.phase!=NativeView::Interactive) return;
-    LogF("Mod menu: navigation action=%d",int(action));
     void* token{};
     if (!CallValue(FindMethodOnObject(v.cancel,"get_Token",0),v.cancel,{},"navigation token",token)) return;
     if (action==NativeView::Help) { Run(v.footer,"OpenHelpAsync",{&token}); return; }
@@ -640,9 +633,9 @@ void FinishActorReload(bool ok) {
     const bool failed=v.reloadStarted && !ok;
     SetCampusText(row.statusText,RowDetailText(row.detailPrefix,
         failed ? "重载失败，请重新进入换装" : ""),"actor reload status");
-    LogF("Mod menu: actor refresh mod=%s started=%d verified=%d",row.modId.c_str(),v.reloadStarted,ok);
+    if (failed) LogErrorF("Mod menu: actor reload failed mod=%s",row.modId.c_str());
+    else if (ok) LogF("Mod menu: actor reload verified mod=%s",row.modId.c_str());
     v.reloadStarted=false;
-    GakumasMod::Runtime::AuditLivePatches("after actor reload");
     v.homeManager=v.reloadTask=nullptr;
     v.reloading=nullptr;
     v.waitingForIdle=v.recovered=false;
@@ -677,7 +670,6 @@ void StartActorReload() {
     auto presenter=ActorScreen(v.origin);
     if (!presenter) return;
     auto screen=ClassNameOf(presenter);
-    LogF("Mod menu: actor route origin=%s screen=%s mod=%s",ClassNameOf(v.origin),screen,v.reloading->modId.c_str());
     void* token=nullptr;
     void* task=nullptr;
     if ((!std::strcmp(screen,"HomeTopScreenPresenter") || !std::strcmp(screen,"HomeWindowPresenter")) && uiApi.homeManager) {
@@ -735,7 +727,6 @@ void RequestActorReload(ModToggleBinding& row) {
     v.deadline=GetTickCount64()+4000;
     bool input=false;
     Run(v.gate,"set_interactable",{&input});
-    LogF("Mod menu: actor refresh requested mod=%s",row.modId.c_str());
 }
 
 void PollActorReload() {
@@ -787,7 +778,6 @@ void ProcessManager() {
     {
         auto top=Get(v.scene,"get_TopNode");
         if (top && top!=v.origin) {
-            Log("Mod menu: scene navigation committed.");
             CloseManager();
             return;
         }
@@ -828,18 +818,10 @@ void ProcessManager() {
             SetCampusText(v.emptyTitle[current],current ? "暂无发型 MOD" : "暂无服装 MOD","active empty title");
             SetCampusText(v.emptyDetail[current],"请将对应类型的 MOD 放入 gakumas-mod\\mods 后重新启动游戏。","active empty detail");
         }
-        LogF("Mod menu: native tab selected index=%d",current);
     }
     if (v.firstLayoutFrames && --v.firstLayoutFrames==0 && v.index==0) {
         auto rect=TransformOf(v.page[0]);
         Call(uiApi.layout,nullptr,{rect},"settled costume layout");
-        Vector2 pos{};
-        CallValue(uiApi.getPosition,rect,{},"settled page position",pos);
-        float alpha=1.f;
-        if (auto fade=Get(v.page[0],"get_RootFade"))
-            CallValue(FindMethodOnObject(fade,"get_alpha",0),fade,{},"settled page opacity",alpha);
-        LogF("Mod menu: settled costume content active=%d x=%.1f y=%.1f alpha=%.2f",
-            InHierarchy(v.content[0]),pos.x,pos.y,alpha);
     }
     for (auto& b:g_toggleBindings) {
         if (!b.clicked) continue;

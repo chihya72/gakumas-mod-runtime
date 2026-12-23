@@ -224,7 +224,9 @@ class RuntimeSourceContractTest(unittest.TestCase):
             source.index("std::vector<void*> CollectLiveReapplyTargets")
         ]
         self.assertIn("ReactivateGameObject(target)", reapply)
-        self.assertIn("Hot-refreshed active character target", reapply)
+        self.assertRegex(reapply, r"if \(ReactivateGameObject\(target\)\)\s*\+\+reactivatedTargets;")
+        self.assertRegex(reapply, r"if \(reactivatedTargets > 0\)\s*\{\s*\+\+refreshed;")
+        self.assertIn("return refreshed;", reapply)
 
         clear_blocks = source[
             source.index("void ClearRuntimePropertyBlocks") :

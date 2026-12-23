@@ -45,7 +45,6 @@ void GmiDrawIntoReflection(void** contextPtr, int mirror) {
     if (g_gmiLiveDraws.empty()) return;
     void* cmd = AcquireScratchCommandBuffer();
     if (!cmd) return;
-    static int lastLogged = -1000;
     int count = 0;
     for (const auto& item : g_gmiLiveDraws) {
         void* renderer = GmiHandleTarget(item.renderer);
@@ -79,18 +78,10 @@ void GmiDrawIntoReflection(void** contextPtr, int mirror) {
         void* drawArgs[]{ mesh, world.data(), material, &submesh, &pass, block };
         if (GmiCall(drawMesh, cmd, drawArgs)) {
             ++count;
-            if (frame-lastLogged>=300 || frame-item.firstSeen==GMI_SETTLE_FRAMES)
-                Log::InfoFmt("[GmiSubmit] frame=%d pass=GmiBakedReflection index=%d mirror=%d renderer=%p name=%s slot=%d",
-                    frame,pass,mirror,renderer,GetUnityObjectNameString(renderer).c_str(),submesh);
         }
     }
     if (!count) return;
     execute(contextPtr, cmd);
-    if (frame - lastLogged >= 300) {
-        lastLogged = frame;
-        Log::InfoFmt("[GmiReflection] frame=%d mirror=%d draws=%d liveSlots=%zu",
-            frame, mirror, count, g_gmiLiveDraws.size());
-    }
 }
 
 void GmiRenderPlanarReflectionHook(void* cmd, void* context, void* renderingData, void* entityManager,

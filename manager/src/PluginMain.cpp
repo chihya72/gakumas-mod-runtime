@@ -97,11 +97,6 @@ namespace {
                 "Runtime API v1 is not answering; manager entry remains disabled.");
             return;
         }
-        char message[256]{};
-        std::snprintf(message, sizeof(message),
-            "Runtime API v1 ready (%zu-byte snapshot); starting the in-game UI probe.",
-            snapshot.size());
-        GakumasModManager::Log(message);
         GakumasModManager::StartCampusUiProbe();
     }
 }

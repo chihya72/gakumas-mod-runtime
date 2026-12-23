@@ -484,8 +484,6 @@ namespace GakumasMod::Runtime {
         AssetBundleRequestGetAssetFn AssetBundleRequest_get_asset_Orig{};
         CampusActorAnimationRigRegisterBonesFn CampusActorAnimationRig_RegisterBones_Orig{};
         CampusActorControllerLateUpdateFn CampusActorController_LateUpdate_Orig{};
-        using CampusActorControllerBuildModelFn = void (*)(void*, void*, void*);
-        CampusActorControllerBuildModelFn CampusActorController_BuildModel_Orig{};
         RendererSetPropertyBlockFn Renderer_SetPropertyBlock_Orig{};
         RendererSetPropertyBlockMaterialIndexFn Renderer_SetPropertyBlockMaterialIndex_Orig{};
         MaterialSetTextureFn Material_SetTexture_Orig{};
@@ -563,11 +561,6 @@ namespace GakumasMod::Runtime {
         // is meant to repair.
         thread_local bool t_internalMaterialAssignment = false;
         std::unordered_set<void*> g_privateMaterials{};
-        std::unordered_set<void*> g_loggedPersistentRenderers{};
-        // Renderers the game submits property blocks for that carry no mod
-        // overrides -- diagnostic only, see ApplyPersistentTextureOverrides.
-        std::unordered_set<void*> g_loggedUnmanagedRenderers{};
-        std::unordered_set<void*> g_loggedGameTextureWrites{};
         std::unordered_map<void*, std::unordered_set<int>> g_runtimeOwnedPropertyBlockSlots{};
         std::unordered_map<void*, std::unordered_map<int, RendererPropertyBlockSnapshot>>
             g_rendererPropertyBlockSnapshots{};
@@ -587,9 +580,7 @@ namespace GakumasMod::Runtime {
         UnityResolve::Method* g_materialSetTextureMethod{};
         UnityResolve::Method* g_materialSetTextureStringMethod{};
         std::unordered_set<std::string> g_dumpedProfiles{};
-        std::atomic_bool g_rigRegisterObserved{};
         std::atomic_bool g_gmiRescanRequested{};   // 角色 rig 刚注册：烘焙半透明清单立刻重扫
-        std::atomic_bool g_nativeChainValidation{};
         std::atomic_bool g_hasPendingReapplies{};
         std::atomic_bool g_pendingReapplyInFlight{};
         std::unordered_set<void*> g_nativeChainAttachedRoots{};
@@ -650,22 +641,6 @@ namespace GakumasMod::Runtime {
             static auto IsNativeObjectAliveFn = reinterpret_cast<bool (*)(void*)>(
                 Il2cppUtils::GetMethodPointer("UnityEngine.CoreModule.dll", "UnityEngine", "Object", "IsNativeObjectAlive"));
             return IsNativeObjectAliveFn ? IsNativeObjectAliveFn(obj) : true;
-        }
-
-        void LogAssetTrace(const char* hookName, const std::string& name, void* result = nullptr, void* requestType = nullptr) {
-            const auto lowered = ToLowerAscii(name);
-            if (lowered.find("mdl_chr_") == std::string::npos
-                && lowered.find("geo_body") == std::string::npos
-                && lowered.find("t_chr_") == std::string::npos) {
-                return;
-            }
-
-            Log::InfoFmt("[ModAssetTrace] %s name=\"%s\" requestType=%p result=%p resultType=%s",
-                hookName,
-                name.c_str(),
-                requestType,
-                result,
-                GetUnityObjectClassName(result));
         }
 
         std::optional<std::string> GetJsonString(const nlohmann::json& data, const char* key) {
@@ -1013,9 +988,6 @@ namespace GakumasMod::Runtime {
                 DestroyComponentImmediate(component);
                 return false;
             }
-            Log::InfoFmt("[ModAsset] 驱动器 %s ← %s（int %zu float %zu vec %zu bone %zu）",
-                gameObject->GetName().c_str(), componentName.c_str(),
-                driver.ints.size(), driver.floats.size(), driver.vectors.size(), driver.bones.size());
             return true;
         }
 
@@ -1148,93 +1120,6 @@ namespace GakumasMod::Runtime {
             return local;
         }
 
-        // 整个 graft-时建骨方案的地基假设：ActorSwingDynamicBone 实现 IActorAnimationBone，
-        // 所以游戏自己的 CampusActorAnimation.Initialize() 会把我们长在 prefab 上的骨
-        // GetComponentsInChildren 收进 initializeData，两张并行表由它保证同长。
-        // 这行就是量它 —— mod 骨没进 swingDynamicBones 的话，参数写得再全也不会有人模拟它。
-        void LogSwingRegistrationCoverage(void* initializeData,
-                const std::unordered_set<std::string>& modBoneNames) {
-            const auto initDataClass = FindClassByName("CampusActorAnimationInitializeData");
-            if (!initDataClass || !initializeData) return;
-            const auto dynamicBones = initDataClass->GetValue<UnityResolve::UnityType::List<void*>*>(
-                initializeData, "swingDynamicBones");
-            const auto initialTransforms = initDataClass->GetValue<UnityResolve::UnityType::List<void*>*>(
-                initializeData, "initialTransforms");
-            if (!dynamicBones) return;
-            std::string missing;
-            std::unordered_set<std::string> present;
-            if (dynamicBones->pList) {
-                for (int i = 0; i < dynamicBones->size; ++i) {
-                    const auto bone = dynamicBones->pList->At(static_cast<unsigned int>(i));
-                    if (!bone) continue;
-                    const auto name = GetUnityObjectNameString(bone);
-                    if (modBoneNames.count(name)) present.insert(name);
-                }
-            }
-            for (const auto& name : modBoneNames) {
-                if (!present.count(name)) missing += name + " ";
-            }
-            Log::InfoFmt("[ModAsset] ActorSwing registration coverage: swingDynamicBones=%d initialTransforms=%d modBonesRegistered=%zu/%zu missing=%s",
-                dynamicBones->size, initialTransforms ? initialTransforms->size : -1,
-                present.size(), modBoneNames.size(),
-                missing.empty() ? "(none)" : missing.c_str());
-        }
-
-        // 把活体 mod 骨的字段原样读回来。建骨写的是 prefab，中间隔着 Instantiate 的深拷贝
-        // 和游戏自己的 Initialize —— 参数有没有活到这一步，只有读回来才知道，别拿"我写过"
-        // 当"它有"。hierarchyDepth 一并读：它是 0 的话这根骨在 job 里根本排不进链。
-        void LogModSwingBoneFields(void* rootTransform) {
-            const auto boneClass = FindClassByName("ActorSwingDynamicBone");
-            const auto rootGameObject = rootTransform
-                ? reinterpret_cast<UnityResolve::UnityType::Component*>(rootTransform)->GetGameObject()
-                : nullptr;
-            if (!boneClass || !rootGameObject || !IsNativeObjectAlive(rootGameObject)) return;
-            const auto modBoneNames = SnapshotCreatedActorSwingBoneNames();
-            const auto readFloat = [&](void* bone, const char* name) {
-                const auto field = boneClass->Get<UnityResolve::Field>(name);
-                return field ? *reinterpret_cast<float*>(
-                    reinterpret_cast<std::uintptr_t>(bone) + field->offset) : -999.0f;
-            };
-            for (const auto bone : rootGameObject->GetComponentsInChildren<void*>(boneClass, true)) {
-                if (!bone || !IsNativeObjectAlive(bone)) continue;
-                const auto name = GetUnityObjectNameString(bone);
-                if (!modBoneNames.count(name)) continue;
-                int depth = -1, useLimit = -1, limits[6]{};
-                if (const auto field = boneClass->Get<UnityResolve::Field>("<hierarchyDepth>k__BackingField")) {
-                    depth = *reinterpret_cast<int*>(reinterpret_cast<std::uintptr_t>(bone) + field->offset);
-                }
-                if (const auto field = boneClass->Get<UnityResolve::Field>("limitInfo")) {
-                    if (const auto limitInfo = *reinterpret_cast<void**>(
-                        reinterpret_cast<std::uintptr_t>(bone) + field->offset)) {
-                        const auto at = reinterpret_cast<std::uintptr_t>(limitInfo);
-                        useLimit = *reinterpret_cast<int*>(at + 16);
-                        for (int i = 0; i < 6; ++i) limits[i] = *reinterpret_cast<int*>(at + 20 + i * 4);
-                    }
-                }
-                float colliderRadius = -1.0f;
-                int collisionMask = 0;
-                if (const auto field = boneClass->Get<UnityResolve::Field>("dynamicCollider")) {
-                    if (const auto collider = *reinterpret_cast<void**>(
-                        reinterpret_cast<std::uintptr_t>(bone) + field->offset)) {
-                        const auto at = reinterpret_cast<std::uintptr_t>(collider);
-                        collisionMask = *reinterpret_cast<int*>(at + 20);
-                        colliderRadius = *reinterpret_cast<float*>(at + 48);
-                    }
-                }
-                Log::InfoFmt("[ModAsset] ActorSwing live bone %s: depth=%d damping=%.3f stiffness=%.4f spring=%.3f pendulum=%.4f pendulumRange=%.3f mass=%.3f wind=%.3f rootWeight=%.3f useLimit=%d limit=[%d,%d][%d,%d][%d,%d] colliderRadius=%.4f collisionMask=%d",
-                    name.c_str(), depth, readFloat(bone, "damping"), readFloat(bone, "stiffness"),
-                    readFloat(bone, "spring"), readFloat(bone, "pendulum"),
-                    readFloat(bone, "pendulumRange"), readFloat(bone, "mass"),
-                    readFloat(bone, "wind"), readFloat(bone, "rootWeight"), useLimit,
-                    limits[0], limits[1], limits[2], limits[3], limits[4], limits[5],
-                    colliderRadius, collisionMask);
-            }
-        }
-
-        // 逐层打印这个角色身上所有 ActorSwingChain 的层参数。游戏自己的裙摆链就在同一份
-        // 输出里，天然是对照组：原版裙摆层实测 around=1、radius 0.015~0.04（bundle 里授权
-        // 的序列化值），而我们的链是运行时新建的 —— UpdateChainInfo 会不会去设 around 这个
-        // 授权字段，只有读回来才知道。around=0 的链没有环形碰撞，等于白建。
         // 给运行时新建的层补授权字段。
         //
         // UpdateChainInfo 只建层的**成员**（哪根骨在第几层），`active` 和 `radius` 是序列化
@@ -1356,144 +1241,10 @@ namespace GakumasMod::Runtime {
                 const auto after = rebuilt
                     ? chainInfoClass->GetValue<UnityResolve::UnityType::List<void*>*>(rebuilt, "layers")
                     : nullptr;
-                const auto hostName = GetUnityObjectNameString(
-                    reinterpret_cast<UnityResolve::UnityType::Component*>(chain)->GetGameObject());
-                const auto configured = ConfigureModChainLayers(after, spec);
-                if (spec && !spec->layers.empty())
-                    Log::InfoFmt("[ModAsset] ActorSwing authored root=%s layers=%zu/%zu roots=%d",
-                        first.c_str(), configured, spec->layers.size(), rootBones->size);
-                Log::InfoFmt("[ModAsset] ActorSwing UpdateChainInfo on mod chain: host=%s layers=%d configured=%zu",
-                    GetUnityObjectNameString(
-                        reinterpret_cast<UnityResolve::UnityType::Component*>(chain)->GetGameObject()).c_str(),
-                    after ? after->size : -1, configured);
+                ConfigureModChainLayers(after, spec);
                 ++built;
             }
             return built;
-        }
-
-        void LogSwingChainLayers(void* rootTransform) {
-            const auto chainClass = FindClassByName("ActorSwingChain");
-            const auto chainInfoClass = FindClassByName("ChainInfo");
-            const auto layerClass = FindClassByName("ChainLayerInfo");
-            const auto rootGameObject = rootTransform
-                ? reinterpret_cast<UnityResolve::UnityType::Component*>(rootTransform)->GetGameObject()
-                : nullptr;
-            if (!chainClass || !chainInfoClass || !layerClass
-                || !rootGameObject || !IsNativeObjectAlive(rootGameObject)) return;
-            const auto modBoneNames = SnapshotCreatedActorSwingBoneNames();
-            for (const auto chain : rootGameObject->GetComponentsInChildren<void*>(chainClass, true)) {
-                if (!chain || !IsNativeObjectAlive(chain)) continue;
-                const auto chainInfo = chainClass->GetValue<void*>(chain, "chains");
-                const auto layers = chainInfo
-                    ? chainInfoClass->GetValue<UnityResolve::UnityType::List<void*>*>(chainInfo, "layers")
-                    : nullptr;
-                if (!layers || !layers->pList) continue;
-                const auto host = GetUnityObjectNameString(
-                    reinterpret_cast<UnityResolve::UnityType::Component*>(chain)->GetGameObject());
-                for (int i = 0; i < layers->size; ++i) {
-                    const auto layer = layers->pList->At(static_cast<unsigned int>(i));
-                    if (!layer) continue;
-                    const auto bones = layerClass->GetValue<UnityResolve::UnityType::List<void*>*>(layer, "bones");
-                    std::string first = "(none)";
-                    bool mine = false;
-                    if (bones && bones->pList && bones->size > 0) {
-                        first = GetUnityObjectNameString(bones->pList->At(0));
-                        for (int b = 0; b < bones->size && !mine; ++b) {
-                            mine = modBoneNames.count(
-                                GetUnityObjectNameString(bones->pList->At(static_cast<unsigned int>(b)))) > 0;
-                        }
-                    }
-                    Log::InfoFmt("[ModAsset] ActorSwing chain layer host=%s mod=%d layer[%d] active=%d around=%d radius=%.4f smoothing=%.4f bones=%d first=%s",
-                        host.c_str(), mine ? 1 : 0, i,
-                        layerClass->GetValue<bool>(layer, "active") ? 1 : 0,
-                        layerClass->GetValue<bool>(layer, "around") ? 1 : 0,
-                        layerClass->GetValue<float>(layer, "radius"),
-                        layerClass->GetValue<float>(layer, "smoothing"),
-                        bones ? bones->size : -1, first.c_str());
-                }
-            }
-        }
-
-        // Inspect the instantiated actor after RegisterBones. Mask membership is not
-        // a contact event. Never write to the live solver from this diagnostic.
-        void LogNativeGraftComponents(UnityResolve::UnityType::GameObject* root) {
-            for (const auto kind : {"Furisode", "Rotation"}) {
-                const std::string prefix = std::string("ActorAnimationQuartzDriver") + kind;
-                const auto component = FindClassByName((prefix + "Bone").c_str());
-                const auto setting = FindClassByName((prefix + "Setting").c_str());
-                if (!component) continue;
-                for (auto item : root->GetComponentsInChildren<void*>(component, true)) {
-                    if (!item || !IsNativeObjectAlive(item)) continue;
-                    const auto host = GetUnityObjectNameString(item);
-                    const bool rotation = prefix.ends_with("Rotation");
-                    if (rotation && host.find("ForeArm_Receive") == std::string::npos) continue;
-                    auto data = component->GetValue<void*>(item, "setting");
-                    int resolved = 0;
-                    if (setting && data) {
-                        for (auto key : {"referenceBone", "referenceFurisodeOffsetBone",
-                                         "referenceSpineBone", "referenceForearmBone", "referenceHandBone"}) {
-                            if (rotation != (std::string(key) == "referenceBone")) continue;
-                            if (setting->Get<UnityResolve::Field>(key) && setting->GetValue<void*>(data, key))
-                                ++resolved;
-                        }
-                    }
-                    Log::InfoFmt("[NativeGraft] driver=%s host=%s setting=%d references=%d/%d",
-                        kind, host.c_str(), data != nullptr, resolved, rotation ? 1 : 4);
-                }
-            }
-            const auto collider = FindClassByName("ActorSwingCollider");
-            if (!collider || !collider->Get<UnityResolve::Field>("collisionMask")) return;
-            for (const bool fixed : {false, true}) {
-                const auto cls = FindClassByName(fixed ? "ActorSwingStaticBone" : "ActorSwingDynamicBone");
-                const auto field = fixed ? "staticCollider" : "dynamicCollider";
-                if (!cls || !cls->Get<UnityResolve::Field>(field)) continue;
-                for (auto item : root->GetComponentsInChildren<void*>(cls, true)) {
-                    if (!item || !IsNativeObjectAlive(item)) continue;
-                    auto data = cls->GetValue<void*>(item, field);
-                    if (!data) continue;
-                    const int mask = collider->GetValue<int>(data, "collisionMask");
-                    if (mask <= 0 || !(mask & 0x7ffff000)) continue;
-                    Log::InfoFmt("[NativeGraft] %s host=%s mask=%d", field,
-                        GetUnityObjectNameString(item).c_str(), mask);
-                }
-            }
-        }
-
-        void LogActorSwingChainStats(void* rootTransform, const char* label) {
-            if (!rootTransform) return;
-            const auto chainClass = FindClassByName("ActorSwingChain");
-            const auto chainInfoClass = FindClassByName("ChainInfo");
-            const auto layerClass = FindClassByName("ChainLayerInfo");
-            if (!chainClass || !chainInfoClass || !layerClass) return;
-
-            const auto rootGameObject = reinterpret_cast<UnityResolve::UnityType::Component*>(rootTransform)
-                ->GetGameObject();
-            if (!rootGameObject || !IsNativeObjectAlive(rootGameObject)) return;
-            LogNativeGraftComponents(rootGameObject);
-            const auto chains = rootGameObject->GetComponentsInChildren<void*>(chainClass, true);
-            for (const auto chain : chains) {
-                if (!chain || !IsNativeObjectAlive(chain)) continue;
-                const auto chainInfo = chainClass->GetValue<void*>(chain, "chains");
-                const auto layers = chainInfo
-                    ? chainInfoClass->GetValue<UnityResolve::UnityType::List<void*>*>(chainInfo, "layers")
-                    : nullptr;
-                int totalBones = 0;
-                if (layers && layers->pList) {
-                    for (int i = 0; i < layers->size; ++i) {
-                        if (const auto layer = layers->pList->At(static_cast<unsigned int>(i))) {
-                            if (const auto bones = layerClass->GetValue<UnityResolve::UnityType::List<void*>*>(layer, "bones"))
-                                totalBones += bones->size;
-                        }
-                    }
-                }
-                const auto stat = layers && layers->pList
-                    ? std::to_string(layers->size) + "layers/" + std::to_string(totalBones) + "bones"
-                    : (chainInfo ? "noLayers" : "noChains");
-                Log::InfoFmt("[ModAsset] %s ActorSwing chain layers: object=%s stats=%s",
-                    label,
-                    GetUnityObjectNameString(chain).c_str(),
-                    stat.c_str());
-            }
         }
 
         size_t AddActorSwingChainsToAnimationData(void* rootTransform, void* initializeData) {
@@ -1567,10 +1318,6 @@ namespace GakumasMod::Runtime {
             if (!rootTransform && self) {
                 rootTransform = reinterpret_cast<UnityResolve::UnityType::Component*>(self)->GetTransform();
             }
-            if (!g_rigRegisterObserved.exchange(true)) {
-                Log::InfoFmt("[ModAsset] CampusActorAnimationRig.RegisterBones observed: self=%p root=%p data=%p",
-                    self, rootTransform, initializeData);
-            }
             RememberActiveAnimationRig(self, rootTransform, initializeData);
             g_gmiRescanRequested = true;   // 新角色到场，别等下一次定时扫描
             const auto nativeChainAttached = AttachNativeChainToLiveRoot(rootTransform);
@@ -1579,80 +1326,18 @@ namespace GakumasMod::Runtime {
             // 建链和补碰撞体是**互相独立**的两件事，别把后者的返回值当前者的开关：sidecar
             // 只要没有 collider/limit 字段（或那两个引用字段当时还没建好），链就会永远停在
             // 空层状态。各自判断自己该不该跑。
-            // Unconditional: the coverage probe below only runs for bones this runtime CREATED, so
-            // on the whole-object route — where the swing rig arrives inside the package — nothing
-            // has ever measured whether the game picked those bones up at all.  Three rounds of
-            // parameter work went by on that blind spot.  atbm-cstm-0140 registers 106 of its own;
-            // a number near that means the game found ours too, a number near zero means it did not.
-            if (const auto initDataClass = FindClassByName("CampusActorAnimationInitializeData")) {
-                const auto bones = initDataClass->GetValue<UnityResolve::UnityType::List<void*>*>(
-                    initializeData, "swingDynamicBones");
-                const auto transforms = initDataClass->GetValue<UnityResolve::UnityType::List<void*>*>(
-                    initializeData, "initialTransforms");
-                // Only fields this class actually declares.  `swingChainLayers` lives on
-                // `IActorAnimationRigData`, not here — reading it by name returned a garbage
-                // pointer and dereferencing it crashed the game during loading.  `GetValue` by
-                // name cannot fail loudly, so the field list has to be checked against the dump
-                // before the call, not after the crash.
-                Log::WarnFmt("[ModAsset] Swing lists the game collected: swingDynamicBones=%d initialTransforms=%d",
-                    bones ? bones->size : -1, transforms ? transforms->size : -1);
-            }
             const auto localBones = ModBonesUnder(rootTransform);
             const bool hasModBones = !localBones.empty();
             if (hasModBones) {
                 // 必须在 orig 之前：RegisterBones 会把各链的 layers 收进 rigData._swingChainLayers，
                 // 层是空的就等于这条链没注册进去。
                 BuildLayersForModChains(rootTransform);
-                LogSwingRegistrationCoverage(initializeData, localBones);
             }
             if (nativeChainAttached) {
-                const auto chainsAdded = AddActorSwingChainsToAnimationData(rootTransform, initializeData);
-                Log::InfoFmt("[ModAsset] Native ActorSwing chain registered before CampusActorAnimationRig.RegisterBones: added=%zu",
-                    chainsAdded);
+                AddActorSwingChainsToAnimationData(rootTransform, initializeData);
             }
             CampusActorAnimationRig_RegisterBones_Orig(self, initializeData);
-            // 未改装的角色不打这些 —— 逐层遍历原版全部链，一个角色几十上百行，
-            // 白白撑大日志还占加载期开销。
-            if (hasModBones) {
-                LogModSwingBoneFields(rootTransform);
-                LogSwingChainLayers(rootTransform);
-            }
-            if (g_nativeChainValidation) {
-                LogActorSwingChainStats(rootTransform, "native");
-            }
             RetryPendingLiveReapplies("RegisterBones");
-        }
-
-        void LogAssetBundleLoadMethodsOnce() {
-            static bool dumped = false;
-            if (dumped) return;
-            dumped = true;
-
-            const auto assetBundleClass = Il2cppUtils::GetClass(
-                "UnityEngine.AssetBundleModule.dll", "UnityEngine", "AssetBundle");
-            if (!assetBundleClass) return;
-
-            for (const auto method : assetBundleClass->methods) {
-                if (!method) continue;
-                const auto methodName = method->name;
-                if (methodName.find("LoadFrom") == std::string::npos
-                    && methodName.find("LoadAsset") == std::string::npos) {
-                    continue;
-                }
-
-                std::string args;
-                for (size_t i = 0; i < method->args.size(); ++i) {
-                    if (i) args += ", ";
-                    args += method->args[i] && method->args[i]->pType
-                        ? method->args[i]->pType->name
-                        : "<unknown>";
-                }
-                Log::InfoFmt("[ModAsset] AssetBundle method: %s(%s) return=%s fn=%p",
-                    methodName.c_str(),
-                    args.c_str(),
-                    method->return_type ? method->return_type->name.c_str() : "<unknown>",
-                    method->function);
-            }
         }
 
         UnityResolve::Class* GetSystemByteClass() {
@@ -1719,8 +1404,6 @@ namespace GakumasMod::Runtime {
                     "UnityEngine.AssetBundle::LoadFromMemory_Internal(System.Byte[],System.UInt32)"));
             if (LoadFromMemoryInternal) {
                 if (auto bundle = LoadFromMemoryInternal(bytes, 0)) {
-                    Log::InfoFmt("[ModAsset] Loaded mod asset bundle via LoadFromMemory_Internal icall: %s",
-                        Paths::Utf8(absolutePath).c_str());
                     return bundle;
                 }
             }
@@ -1733,13 +1416,10 @@ namespace GakumasMod::Runtime {
                 if (auto bundle = LoadFromMemoryInternalMethod->Invoke<void*>(
                     bytes,
                     static_cast<uint32_t>(0))) {
-                    Log::InfoFmt("[ModAsset] Loaded mod asset bundle via managed LoadFromMemory_Internal: %s",
-                        Paths::Utf8(absolutePath).c_str());
                     return bundle;
                 }
             }
 
-            LogAssetBundleLoadMethodsOnce();
             Log::ErrorFmt("[ModAsset] Cannot load mod asset bundle via LoadFromMemory_Internal: %s",
                 Paths::Utf8(absolutePath).c_str());
             return nullptr;
@@ -1781,8 +1461,6 @@ namespace GakumasMod::Runtime {
                 return nullptr;
             }
 
-            Log::InfoFmt("[ModAsset] Loaded mod asset bundle via font-style LoadFromFileAsync: %s",
-                normalizedPath.c_str());
             return bundle;
         }
 
@@ -2173,32 +1851,8 @@ namespace GakumasMod::Runtime {
                 }
                 g_registeredReplacements.emplace_back(replacement);
                 ++loadedCount;
-                Log::InfoFmt("[ModAsset] Registered replacement candidate: %s -> %s (%s) modId=%s mod=%s enabled=%d part=%s priority=%d wholeObject=%d skeleton=%s rendererRules=%zu materialCopies=%zu textures=%zu colors=%zu floats=%zu",
-                    sourceName->c_str(),
-                    assetName.c_str(),
-                    Paths::Utf8(bundlePath).c_str(),
-                    modId.c_str(),
-                    modName.c_str(),
-                    replacement->sessionEnabled ? 1 : 0,
-                    replacement->part.c_str(),
-                    replacement->priority,
-                    replacement->replaceWholeObject ? 1 : 0,
-                    replacement->skeletonAssetName.c_str(),
-                    replacement->rendererRules.size(),
-                    replacement->materialCopies.size(),
-                    replacement->materialTextures.size(),
-                    replacement->materialColors.size(),
-                    replacement->materialFloats.size());
-                if (!replacement->transparentMaterials.empty()) {
-                    std::string slots;
-                    for (const auto& transparent : replacement->transparentMaterials) {
-                        slots += (slots.empty() ? "" : ", ") + std::to_string(transparent.materialSlot)
-                            + ":" + transparent.assetName
-                            + " alpha=" + std::to_string(transparent.alpha);
-                    }
-                    Log::InfoFmt("[ModAsset] Transparent materials declared: %s count=%zu [%s]",
-                        sourceName->c_str(), replacement->transparentMaterials.size(), slots.c_str());
-                }
+                Log::InfoFmt("[ModAsset] Registered mod=%s target=%s enabled=%d",
+                    modId.c_str(), sourceName->c_str(), replacement->sessionEnabled ? 1 : 0);
             }
 
             Log::InfoFmt("[ModAsset] Manifest loaded: %s, replacements=%d", modName.c_str(), loadedCount);
@@ -2377,11 +2031,6 @@ namespace GakumasMod::Runtime {
                 if (slot) UnityResolve::Invoke<void>("il2cpp_gchandle_free", slot);
                 slot = UnityResolve::Invoke<Il2CppGCHandle>("il2cpp_gchandle_new", modAsset, false);
             }
-            Log::InfoFmt("[ModAsset] Loaded mod asset: %s type=%s result=%p resultType=%s",
-                assetName.c_str(),
-                typeName.c_str(),
-                modAsset,
-                GetUnityObjectClassName(modAsset));
             return modAsset;
         }
 
@@ -2441,11 +2090,6 @@ namespace GakumasMod::Runtime {
                 g_runtimeMeshHandles[clone] =
                     UnityResolve::Invoke<Il2CppGCHandle>("il2cpp_gchandle_new", clone, false);
             }
-            Log::InfoFmt("[ModAsset] Cloned mod mesh before patch: %s renderer=%zu sourceMesh=%p clonedMesh=%p",
-                sourceName.c_str(),
-                rendererIndex,
-                obj,
-                clone);
             return clone;
         }
 
@@ -2538,12 +2182,6 @@ namespace GakumasMod::Runtime {
                 reinterpret_cast<SetEnabledFn>(setEnabled->function)(
                     renderer, true, setEnabled->address);
             }
-            Log::InfoFmt(
-                "[ModAsset] Refreshed active SkinnedMeshRenderer state: renderer=%s wasEnabled=%d resetBounds=%d resetLocalBounds=%d",
-                GetUnityObjectNameString(renderer).c_str(),
-                wasEnabled ? 1 : 0,
-                resetBounds && resetBounds->function ? 1 : 0,
-                resetLocalBounds && resetLocalBounds->function ? 1 : 0);
         }
 
         int GetMeshVertexCount(void* mesh) {
@@ -2794,8 +2432,6 @@ namespace GakumasMod::Runtime {
                     return false;
                 }
                 text.assign(std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>());
-                Log::WarnFmt("[ModAsset][EXPERIMENT] Loaded protocol-2 sidecar beside manifest: %s",
-                    Paths::Utf8(sidecarPath).c_str());
             }
             else {
                 const auto asset = LoadLocalModAssetFromBundle(
@@ -2878,9 +2514,6 @@ namespace GakumasMod::Runtime {
                 // 它判"还是不是同一份骨架"。
                 fingerprint = document["buildId"].get<std::string>() + "/"
                     + std::to_string(std::hash<std::string>{}(text));
-                Log::InfoFmt("[ModAsset] IP skeleton sidecar protocol=%d buildId=%s fingerprint=%s source=%s",
-                    runtimeProtocol, document["buildId"].get<std::string>().c_str(),
-                    fingerprint.c_str(), replacement.sourceName.c_str());
                 if (options.sourceProxyRestOnly) {
                     Log::WarnFmt("[ModAsset][EXPERIMENT] Source-proxy mode=%d enabled: source=%s; physics is still disabled (0=rest-only, 1=minimal bridge, 2=full bridge)",
                         options.sourceProxyAnimationMode, replacement.sourceName.c_str());
@@ -3127,12 +2760,6 @@ namespace GakumasMod::Runtime {
                         }
                     }
 
-                    Log::InfoFmt("[ModAsset][EXPERIMENT] Source-proxy protocol 2 sidecar: transforms=%zu skinBones=%zu semanticMap=%zu rootTransform=%s rootBone=%s headSocket=%d",
-                        bones.size(), options.sourceProxySkinBones.size(),
-                        options.sourceProxySemanticMap.size(),
-                        options.sourceProxyRootTransformName.c_str(),
-                        options.sourceProxyRootBoneName.c_str(),
-                        options.sourceProxyHeadSocket);
                 }
 
                 extraBones.clear();
@@ -3243,20 +2870,15 @@ namespace GakumasMod::Runtime {
                 auto& replacement = *replacementPtr;
                 if (!replacement.attachToOriginal || !replacement.attachAsset) continue;
                 bool matched = false;
-                void* matchedMesh = nullptr;
                 for (const auto renderer : renderers) {
                     const auto mesh = GetSkinnedMeshRendererSharedMesh(renderer);
                     if (mesh && std::find(replacement.attachSourceMeshes.begin(), replacement.attachSourceMeshes.end(), mesh)
                         != replacement.attachSourceMeshes.end()) {
                         matched = true;
-                        matchedMesh = mesh;
                         break;
                     }
                 }
                 if (!matched) {
-                    Log::InfoFmt("[ModAsset] Native chain live-root mismatch: root=%s target=%s renderers=%zu sourceMeshes=%zu",
-                        GetUnityObjectNameString(rootGameObject).c_str(), replacement.sourceName.c_str(),
-                        renderers.size(), replacement.attachSourceMeshes.size());
                     continue;
                 }
 
@@ -3271,9 +2893,6 @@ namespace GakumasMod::Runtime {
                     std::lock_guard swingStateLock(g_swingStateMutex);
                     g_nativeChainAttachedRoots.emplace(rootGameObject);
                 }
-                Log::InfoFmt("[ModAsset] Attached native chain subtree to live actor: root=%s source=%s matchedMesh=%s clone=%p",
-                    GetUnityObjectNameString(rootGameObject).c_str(), replacement.sourceName.c_str(),
-                    GetUnityObjectNameString(matchedMesh).c_str(), subtreeClone);
                 return true;
             }
             return false;
@@ -3388,8 +3007,6 @@ namespace GakumasMod::Runtime {
                     g_chainByFirstRoot[profileKey] = spec;
                 }
                 ++built;
-                Log::InfoFmt("[ModAsset] ActorSwing chain built on prefab: host=%s category=%s chainLength=%d roots=%zu/%zu",
-                    host->first.c_str(), spec.category.c_str(), spec.chainLength, added, spec.rootBones.size());
             }
             return built;
         }
@@ -3547,9 +3164,6 @@ namespace GakumasMod::Runtime {
             if (cacheIsAlive) {
                 sourceRootBone = candidateBones[rootIndex];
                 proxyTree = candidateBones;
-                Log::InfoFmt("[ModAsset][EXPERIMENT] Reused source proxy rest skeleton: %s renderer=%zu transforms=%zu skinBones=%zu root=%s",
-                    sourceName.c_str(), rendererIndex, candidateBones.size(), skinBones.size(),
-                    sidecarBones[rootIndex].name.c_str());
                 return makeRendererArray(candidateBones);
             }
             if (!candidateBones.empty()) {
@@ -3651,10 +3265,6 @@ namespace GakumasMod::Runtime {
 
             sourceRootBone = proxyBones[rootIndex];
             proxyTree = proxyBones;
-            Log::WarnFmt("[ModAsset][EXPERIMENT] Built source proxy skeleton: %s renderer=%zu transforms=%zu skinBones=%zu semanticMatches=%zu semanticMap=%zu root=%s parent=%s; do not judge animation in this build",
-                sourceName.c_str(), rendererIndex, proxyBones.size(), skinBones.size(),
-                semanticMatches, options.sourceProxySemanticMap.size(),
-                sidecarBones[rootIndex].name.c_str(), GetUnityObjectNameString(proxyParent).c_str());
             return makeRendererArray(proxyBones);
         }
 
@@ -3758,8 +3368,6 @@ namespace GakumasMod::Runtime {
                     g_sourceProxyBridges.end(),
                     [&](const SourceProxyBridge& item) { return item.renderer == originalRenderer; });
                 if (existing != g_sourceProxyBridges.end() && !existing->links.empty()) {
-                    Log::InfoFmt("[ModAsset][EXPERIMENT] Animation bridge already armed for this renderer, kept: %s driven=%zu",
-                        sourceName.c_str(), existing->links.size());
                     return existing->links.size();
                 }
             }
@@ -3787,7 +3395,6 @@ namespace GakumasMod::Runtime {
                 [](const auto& left, const auto& right) { return left.first < right.first; });
 
             SourceProxyBridge bridge{ originalRenderer, sourceName, {} };
-            std::string mapping;
             size_t unmatched = 0;
             size_t restDisagreements = 0;
             struct RestCandidate {
@@ -3877,8 +3484,6 @@ namespace GakumasMod::Runtime {
                         hipsBindposeRestKnown = true;
                     }
                 }
-                mapping += (mapping.empty() ? "" : ", ") + *semantic + "->"
-                    + sidecarBones[static_cast<size_t>(transformIndex)].name;
             }
 
             // A quarter of the driven bones disagreeing is nowhere near either regime (6/52
@@ -3919,8 +3524,6 @@ namespace GakumasMod::Runtime {
                 bridge.headProxyName = GetUnityObjectNameString(
                     proxyTree[static_cast<size_t>(options.sourceProxyHeadSocket)]);
             }
-            const auto headMapping = bridge.headGameName.empty()
-                ? std::string("none") : bridge.headGameName + "->" + bridge.headProxyName;
 
             // Locomotion, as a delta from each rig's own rest — same shape as the rotations,
             // and the posed case takes the same fallback rather than a rule of its own: a
@@ -3948,11 +3551,6 @@ namespace GakumasMod::Runtime {
                 // Actors that already decided they had no bridge get to look again.
                 g_sourceProxyLiveBridges.clear();
             }
-            Log::WarnFmt("[ModAsset][EXPERIMENT] Animation bridge armed: %s mode=%d driven=%zu unmatched=%zu restDisagreements=%zu restSource=%s hipTranslation=%d head=%s physics=0 map=[%s]",
-                sourceName.c_str(), options.sourceProxyAnimationMode, driven, unmatched,
-                restDisagreements, skeletonIsPosed ? "bindpose(actor was posed)" : "transform",
-                bridge.hipsGameName.empty() ? 0 : 1,
-                headMapping.c_str(), mapping.c_str());
             return driven;
         }
 
@@ -4036,9 +3634,6 @@ namespace GakumasMod::Runtime {
                 live.headGameBone = headGame->second;
                 live.headProxyBone = headProxy->second;
             }
-            Log::WarnFmt("[ModAsset][EXPERIMENT] Animation bridge bound to live actor: actor=%p scope=%s transforms=%zu driven=%zu proxies=%zu expected=%zu head=%d duplicateProxyNames=%zu",
-                actor, scope, byName.size(), live.links.size(), proxiesFound, expected,
-                live.headGameBone ? 1 : 0, duplicateProxyNames);
             if (duplicateProxyNames) {
                 Log::ErrorFmt("[ModAsset][EXPERIMENT] Actor carries an orphaned proxy skeleton: actor=%p duplicateProxyNames=%zu — the bridge may be driving bones nothing renders",
                     actor, duplicateProxyNames);
@@ -4362,10 +3957,6 @@ namespace GakumasMod::Runtime {
                     ++extraCreated;
                 }
             }
-            if (!extraBones.empty()) {
-                Log::InfoFmt("[ModAsset] Chain tips attached: %zu/%zu renderer=%zu",
-                    extraCreated, extraBones.size(), rendererIndex);
-            }
 
             // 链在这里建：骨和 tip 都已就位，而 prefab 还没被 Instantiate。
             // 把本次产出的骨映射直接传下去，别让它再按名字全层级找一遍。
@@ -4388,37 +3979,6 @@ namespace GakumasMod::Runtime {
 
         void UpdateMaxBoneIndex(int& currentMax, const int boneIndex) {
             if (boneIndex > currentMax) currentMax = boneIndex;
-        }
-
-        void AddBoneWeightStat(std::vector<double>& totals, const int boneIndex, const float weight) {
-            if (weight <= 0.0f || boneIndex < 0 || static_cast<size_t>(boneIndex) >= totals.size()) return;
-            totals[static_cast<size_t>(boneIndex)] += static_cast<double>(weight);
-        }
-
-        std::string FormatTopBoneWeightStats(const std::vector<double>& totals, UnityArray<void*>* bones, const size_t limit) {
-            std::vector<size_t> indices;
-            indices.reserve(totals.size());
-            for (size_t i = 0; i < totals.size(); ++i) {
-                if (totals[i] > 0.000001) indices.push_back(i);
-            }
-
-            std::sort(indices.begin(), indices.end(), [&](const size_t left, const size_t right) {
-                return totals[left] > totals[right];
-            });
-
-            std::string result;
-            const auto count = indices.size() < limit ? indices.size() : limit;
-            for (size_t i = 0; i < count; ++i) {
-                const auto boneIndex = indices[i];
-                if (!result.empty()) result += ", ";
-                const auto boneName = bones && boneIndex < bones->max_length
-                    ? GetUnityObjectNameString(bones->At(static_cast<unsigned int>(boneIndex)))
-                    : std::string{};
-                result += boneName.empty() ? "#" + std::to_string(boneIndex) : boneName;
-                result += ":";
-                result += std::to_string(totals[boneIndex]);
-            }
-            return result;
         }
 
         void RemapBoneInfluence(int& boneIndex, float& weight, const int fallbackBoneIndex,
@@ -4559,14 +4119,6 @@ namespace GakumasMod::Runtime {
                 std::lock_guard meshLock(g_runtimeMeshHandleMutex);
                 g_transformedMeshSet.emplace(modMesh);
             }
-            Log::InfoFmt("[ModAsset] Transformed mod mesh vertices to original renderer space: %s renderer=%zu vertices=%zu normals=%zu tangents=%zu originalRenderer=\"%s\" modRenderer=\"%s\"",
-                sourceName.c_str(),
-                rendererIndex,
-                static_cast<size_t>(vertices->max_length),
-                normalCount,
-                tangentCount,
-                GetUnityObjectNameString(originalRenderer).c_str(),
-                GetUnityObjectNameString(modRenderer).c_str());
             return true;
         }
 
@@ -4699,25 +4251,13 @@ namespace GakumasMod::Runtime {
                 // array and rootBone above already point at the new tree.  Retiring it any
                 // earlier is what crashed the game inside its own LateUpdate on mod OFF→ON.
                 DestroyRetiredSourceProxyContainers(retiredProxyContainers);
-                Log::WarnFmt("[ModAsset][EXPERIMENT] Retired previous source proxy containers: %s renderer=%zu containers=%zu",
-                    sourceName.c_str(), rendererIndex, retiredProxyContainers.size());
             }
             if (sidecarOptions.sourceProxyRestOnly) {
                 // Armed after the renderer is fully swapped: a bridge whose renderer never
                 // took the mesh would drive bones nothing renders.
-                const auto driven = BuildSourceProxyAnimationBridge(
+                BuildSourceProxyAnimationBridge(
                     originalRenderer, originalBones, GetMeshBindposes(originalMesh),
                     sourceProxyTree, sidecarBones, sidecarOptions, sourceName);
-                Log::WarnFmt("[ModAsset][EXPERIMENT] Applied source-proxy skinning: %s renderer=%zu semanticMatches=%zu createdBones=%zu bones=%zu boneWeights=%zu sourceWeights=1 sourceBindposes=1 animationBridge=%zu physics=0",
-                    sourceName.c_str(), rendererIndex, matchedBones, createdBones,
-                    static_cast<size_t>(graftedBones->max_length),
-                    static_cast<size_t>(modBoneWeights->max_length), driven);
-            }
-            else {
-                Log::InfoFmt("[ModAsset] Applied lossless IP skeleton graft: %s renderer=%zu matchedBones=%zu createdBones=%zu bones=%zu boneWeights=%zu swingPrepared=%zu droppedInfluences=0 fallbackVertices=0",
-                    sourceName.c_str(), rendererIndex, matchedBones, createdBones,
-                    static_cast<size_t>(graftedBones->max_length), static_cast<size_t>(modBoneWeights->max_length),
-                    createdDynamicBones.size());
             }
             std::error_code motionError;
             if ((sidecarOptions.measureJoints || std::filesystem::is_regular_file(
@@ -4779,8 +4319,6 @@ namespace GakumasMod::Runtime {
             size_t fallbackVertices = 0;
             int maxOriginalBoneIndex = -1;
             int maxModBoneIndex = -1;
-            std::vector<double> modBoneWeightTotals(modBones->max_length, 0.0);
-            std::vector<double> originalBoneWeightTotals(originalBones->max_length, 0.0);
             const auto originalRootName = GetUnityObjectNameString(GetSkinnedMeshRendererRootBone(originalRenderer));
             const auto modRootName = GetUnityObjectNameString(GetSkinnedMeshRendererRootBone(modRenderer));
             const auto useModBindposes = !originalRootName.empty() && originalRootName == modRootName && modBindposes->max_length > 0;
@@ -4813,10 +4351,6 @@ namespace GakumasMod::Runtime {
                 UpdateMaxBoneIndex(maxModBoneIndex, weight.boneIndex1);
                 UpdateMaxBoneIndex(maxModBoneIndex, weight.boneIndex2);
                 UpdateMaxBoneIndex(maxModBoneIndex, weight.boneIndex3);
-                AddBoneWeightStat(modBoneWeightTotals, weight.boneIndex0, weight.weight0);
-                AddBoneWeightStat(modBoneWeightTotals, weight.boneIndex1, weight.weight1);
-                AddBoneWeightStat(modBoneWeightTotals, weight.boneIndex2, weight.weight2);
-                AddBoneWeightStat(modBoneWeightTotals, weight.boneIndex3, weight.weight3);
 
                 RemapBoneInfluence(weight.boneIndex0, weight.weight0, fallbackBoneIndex, modToOriginalBoneIndex, remappedIndices, droppedInfluences);
                 RemapBoneInfluence(weight.boneIndex1, weight.weight1, fallbackBoneIndex, modToOriginalBoneIndex, remappedIndices, droppedInfluences);
@@ -4828,66 +4362,13 @@ namespace GakumasMod::Runtime {
                 UpdateMaxBoneIndex(maxOriginalBoneIndex, weight.boneIndex1);
                 UpdateMaxBoneIndex(maxOriginalBoneIndex, weight.boneIndex2);
                 UpdateMaxBoneIndex(maxOriginalBoneIndex, weight.boneIndex3);
-                AddBoneWeightStat(originalBoneWeightTotals, weight.boneIndex0, weight.weight0);
-                AddBoneWeightStat(originalBoneWeightTotals, weight.boneIndex1, weight.weight1);
-                AddBoneWeightStat(originalBoneWeightTotals, weight.boneIndex2, weight.weight2);
-                AddBoneWeightStat(originalBoneWeightTotals, weight.boneIndex3, weight.weight3);
                 remappedBoneWeights->At(static_cast<unsigned int>(i)) = weight;
             }
 
             SetMeshBindposes(modMesh, remappedBindposes);
             SetMeshBoneWeights(modMesh, remappedBoneWeights);
             RecalculateMeshBounds(modMesh);
-            Log::InfoFmt("[ModAsset] Patched mod mesh skinning to original order: %s renderer=%zu matchedBones=%zu originalBones=%zu modBones=%zu boneWeights=%zu remappedIndices=%zu remappedBindposes=%zu bindposeMode=%s originalRoot=\"%s\" modRoot=\"%s\" droppedInfluences=%zu fallbackVertices=%zu fallbackBoneIndex=%d maxModBoneIndex=%d maxOriginalBoneIndex=%d bindposes=%zu",
-                sourceName.c_str(),
-                rendererIndex,
-                matchedBones,
-                static_cast<size_t>(originalBones->max_length),
-                static_cast<size_t>(modBones->max_length),
-                static_cast<size_t>(modBoneWeights->max_length),
-                remappedIndices,
-                remappedBindposeCount,
-                bindposeMode,
-                originalRootName.c_str(),
-                modRootName.c_str(),
-                droppedInfluences,
-                fallbackVertices,
-                fallbackBoneIndex,
-                maxModBoneIndex,
-                maxOriginalBoneIndex,
-                static_cast<size_t>(remappedBindposes->max_length));
-            Log::InfoFmt("[ModAsset] Weighted bone diagnostics: %s renderer=%zu modTop=[%s] originalTop=[%s]",
-                sourceName.c_str(),
-                rendererIndex,
-                FormatTopBoneWeightStats(modBoneWeightTotals, modBones, 16).c_str(),
-                FormatTopBoneWeightStats(originalBoneWeightTotals, originalBones, 16).c_str());
             return matchedBones > 0;
-        }
-
-        void LogSkinnedMeshRendererDiagnostics(const std::string& sourceName, const size_t rendererIndex,
-            void* originalRenderer, void* modRenderer, void* originalMesh, void* modMesh, const char* stage) {
-            const auto originalBones = GetSkinnedMeshRendererBones(originalRenderer);
-            const auto modBones = GetSkinnedMeshRendererBones(modRenderer);
-            const auto originalBindposes = GetMeshBindposes(originalMesh);
-            const auto modBindposes = GetMeshBindposes(modMesh);
-            const auto originalRootBone = GetSkinnedMeshRendererRootBone(originalRenderer);
-            const auto modRootBone = GetSkinnedMeshRendererRootBone(modRenderer);
-            Log::InfoFmt("[ModAsset] Mesh diagnostics %s: %s renderer=%zu originalRenderer=\"%s\" modRenderer=\"%s\" originalMesh=\"%s\" modMesh=\"%s\" originalVertices=%d modVertices=%d originalBones=%zu modBones=%zu originalBindposes=%zu modBindposes=%zu originalRoot=\"%s\" modRoot=\"%s\"",
-                stage,
-                sourceName.c_str(),
-                rendererIndex,
-                GetUnityObjectNameString(originalRenderer).c_str(),
-                GetUnityObjectNameString(modRenderer).c_str(),
-                GetUnityObjectNameString(originalMesh).c_str(),
-                GetUnityObjectNameString(modMesh).c_str(),
-                GetMeshVertexCount(originalMesh),
-                GetMeshVertexCount(modMesh),
-                originalBones ? static_cast<size_t>(originalBones->max_length) : 0,
-                modBones ? static_cast<size_t>(modBones->max_length) : 0,
-                originalBindposes ? static_cast<size_t>(originalBindposes->max_length) : 0,
-                modBindposes ? static_cast<size_t>(modBindposes->max_length) : 0,
-                GetUnityObjectNameString(originalRootBone).c_str(),
-                GetUnityObjectNameString(modRootBone).c_str());
         }
 
         std::optional<size_t> FindRendererIndexByName(const std::vector<void*>& renderers,
@@ -5051,69 +4532,6 @@ namespace GakumasMod::Runtime {
             return true;
         }
 
-        // Shader name, keywords and every scalar the shader declares.  Colours
-        // and vectors are left out on purpose: their 16-byte return would need
-        // the hidden-pointer ABI, and a stale-derived-state difference shows up
-        // in a keyword or a scalar first.
-        std::string DescribeMaterialState(void* material) {
-            if (!material) return {};
-            static auto Material_get_shader = reinterpret_cast<void* (*)(void*)>(
-                Il2cppUtils::GetMethodPointer(
-                    "UnityEngine.CoreModule.dll", "UnityEngine", "Material", "get_shader"));
-            static auto Material_get_shaderKeywords =
-                reinterpret_cast<UnityArray<Il2cppString*>* (*)(void*)>(
-                    Il2cppUtils::GetMethodPointer("UnityEngine.CoreModule.dll", "UnityEngine",
-                        "Material", "get_shaderKeywords"));
-            static auto Material_GetFloat = reinterpret_cast<float (*)(void*, int)>(
-                Il2cppUtils::GetMethodPointer("UnityEngine.CoreModule.dll", "UnityEngine",
-                    "Material", "GetFloat", { "System.Int32" }));
-            static auto Shader_GetPropertyCount = reinterpret_cast<int (*)(void*)>(
-                Il2cppUtils::GetMethodPointer(
-                    "UnityEngine.CoreModule.dll", "UnityEngine", "Shader", "GetPropertyCount"));
-            static auto Shader_GetPropertyName = reinterpret_cast<Il2cppString* (*)(void*, int)>(
-                Il2cppUtils::GetMethodPointer("UnityEngine.CoreModule.dll", "UnityEngine",
-                    "Shader", "GetPropertyName", { "System.Int32" }));
-            static auto Shader_GetPropertyType = reinterpret_cast<int (*)(void*, int)>(
-                Il2cppUtils::GetMethodPointer("UnityEngine.CoreModule.dll", "UnityEngine",
-                    "Shader", "GetPropertyType", { "System.Int32" }));
-
-            std::string result;
-            if (Material_get_shaderKeywords) {
-                if (const auto keywords = Material_get_shaderKeywords(material)) {
-                    result += " keywords=[";
-                    for (std::uintptr_t i = 0; i < keywords->max_length; ++i) {
-                        if (const auto keyword = keywords->At(static_cast<unsigned int>(i))) {
-                            if (i) result += ",";
-                            result += keyword->ToString();
-                        }
-                    }
-                    result += "]";
-                }
-            }
-            const auto shader = Material_get_shader ? Material_get_shader(material) : nullptr;
-            if (!shader || !Shader_GetPropertyCount || !Shader_GetPropertyName
-                || !Shader_GetPropertyType || !Material_GetFloat) {
-                return result;
-            }
-            result += " floats=[";
-            bool first = true;
-            const auto count = Shader_GetPropertyCount(shader);
-            for (int i = 0; i < count; ++i) {
-                // ShaderPropertyType: 0 Color, 1 Vector, 2 Float, 3 Range, 4 Texture.
-                const auto type = Shader_GetPropertyType(shader, i);
-                if (type != 2 && type != 3) continue;
-                const auto name = Shader_GetPropertyName(shader, i);
-                if (!name) continue;
-                const auto propertyName = name->ToString();
-                if (!first) result += ",";
-                first = false;
-                result += Log::Format("%s=%.4f", propertyName.c_str(),
-                    Material_GetFloat(material, GetShaderPropertyId(propertyName)));
-            }
-            result += "]";
-            return result;
-        }
-
         void* GetMaterialTexture(void* material, const int propertyId) {
             static auto method = Il2cppUtils::GetMethod(
                 "UnityEngine.CoreModule.dll", "UnityEngine", "Material", "GetTexture",
@@ -5227,8 +4645,6 @@ namespace GakumasMod::Runtime {
                 g_privateMaterials.emplace(clone);
                 if (handle) g_runtimeMaterialHandles.emplace_back(handle);
             }
-            Log::InfoFmt("[ModAsset] Cloned private material: %s renderer=%zu slot=%zu source=%p clone=%p",
-                sourceName.c_str(), rendererIndex, materialIndex, material, clone);
             return clone;
         }
 
@@ -5310,20 +4726,8 @@ namespace GakumasMod::Runtime {
                     material, propertyId, textureReplacement.propertyName, textureAsset,
                     previousTexture);
                 ++applied;
-                Log::InfoFmt("[ModAsset] Applied material texture: %s renderer=%zu rendererName=\"%s\" slot=%d property=%s texture=%s result=%p",
-                    replacement.sourceName.c_str(),
-                    rendererIndex,
-                    activeRendererName.c_str(),
-                    textureReplacement.materialSlot,
-                    textureReplacement.propertyName.c_str(),
-                    textureReplacement.assetName.c_str(),
-                    textureAsset);
             }
 
-            if (applied > 0) {
-                Log::InfoFmt("[ModAsset] Material texture replacement finished: %s renderer=%zu applied=%zu",
-                    replacement.sourceName.c_str(), rendererIndex, applied);
-            }
             return applied > 0;
         }
 
@@ -5368,19 +4772,10 @@ namespace GakumasMod::Runtime {
 
                 materials->At(static_cast<unsigned int>(materialCopy.toSlot)) = sourceMaterial;
                 ++applied;
-                Log::InfoFmt("[ModAsset] Copied material slot: %s renderer=%zu rendererName=\"%s\" from=%d to=%d material=\"%s\"",
-                    replacement.sourceName.c_str(),
-                    rendererIndex,
-                    activeRendererName.c_str(),
-                    materialCopy.fromSlot,
-                    materialCopy.toSlot,
-                    GetUnityObjectNameString(sourceMaterial).c_str());
             }
 
             if (applied > 0) {
                 SetRendererSharedMaterials(renderer, materialsObject);
-                Log::InfoFmt("[ModAsset] Material slot copy finished: %s renderer=%zu applied=%zu",
-                    replacement.sourceName.c_str(), rendererIndex, applied);
                 return true;
             }
             return false;
@@ -5401,7 +4796,7 @@ namespace GakumasMod::Runtime {
             void* fallback{};
             std::string asset;
             unsigned misses{};
-            bool restored{}, failed{}, reported{}, addFailed{};
+            bool restored{}, failed{}, addFailed{};
         };
         std::unordered_map<void*, BodyRampBinding> g_bodyRamps;
         std::unordered_map<void*, unsigned long long> g_nextRampCheck;
@@ -5428,10 +4823,8 @@ namespace GakumasMod::Runtime {
                     Log::ErrorFmt("[BodyRamp] source=%s state=tracking_failed", name.c_str());
                     return;
                 }
-                Log::InfoFmt("[BodyRamp] source=%s state=tracking atlas=%p", name.c_str(), atlas);
             }
             record.asset = name;
-            if (record.restored != restored) record.reported = false;
             record.restored = restored;
             record.baseRamp = baseRamp;
             record.baseAdd = baseAdd;
@@ -5472,9 +4865,8 @@ namespace GakumasMod::Runtime {
             for (auto key : { "_RampMap", "_RampAddMap" }) {
                 const auto id = GetShaderPropertyId(key);
                 auto tex = LiveRamp(src, key, id);
-                if (tex && MaterialHasProperty(dst, key) && GetMaterialTexture(dst, id) != tex
-                    && SetMaterialTexture(dst, id, tex))
-                    Log::InfoFmt("[BodyRamp] synced %s material=%p texture=%p", key, dst, tex);
+                if (tex && MaterialHasProperty(dst, key) && GetMaterialTexture(dst, id) != tex)
+                    SetMaterialTexture(dst, id, tex);
             }
         }
 
@@ -5581,10 +4973,6 @@ namespace GakumasMod::Runtime {
                 }
                 if (rec.failed && before)
                     Log::NoticeFmt("[BodyRamp] source=%s mode=%s state=recovered", rec.asset.c_str(), mode);
-                if (!rec.reported) {
-                    Log::InfoFmt("[BodyRamp] source=%s mode=%s state=checked actor=%p material=%p", rec.asset.c_str(), mode, actor, mat);
-                    rec.reported = true;
-                }
                 rec.misses = 0;
                 rec.failed = false;
             }
@@ -5623,7 +5011,6 @@ namespace GakumasMod::Runtime {
 
             const auto slots = static_cast<size_t>(modMaterials->max_length);
             auto adopted = UnityArray<void*>::New(materialClass, slots);
-            std::string carriedReport;
             for (size_t index = 0; index < slots; ++index) {
                 auto selected = templateMaterial;
                 if (matchNames && modMaterials->At(index)) {
@@ -5640,20 +5027,14 @@ namespace GakumasMod::Runtime {
                     : CloneUnityObject(selected, sourceName, rendererIndex);
                 if (!clone) return nullptr;
                 const auto source = modMaterials->At(static_cast<unsigned int>(index));
-                size_t carried = 0;
                 for (const auto property : kCarried) {
                     if (!source || !MaterialHasProperty(source, property)) continue;
                     const auto propertyId = GetShaderPropertyId(property);
                     const auto texture = GetMaterialTexture(source, propertyId);
-                    if (texture && SetMaterialTexture(clone, propertyId, texture)) ++carried;
+                    if (texture) SetMaterialTexture(clone, propertyId, texture);
                 }
                 adopted->At(static_cast<unsigned int>(index)) = clone;
-                carriedReport += (carriedReport.empty() ? "" : ", ")
-                    + GetUnityObjectNameString(source) + ":" + std::to_string(carried);
             }
-            Log::WarnFmt("[ModAsset] Adopted game material for mod submeshes: %s renderer=%zu slots=%zu template=%s carried=[%s]",
-                sourceName.c_str(), rendererIndex, slots,
-                GetUnityObjectNameString(templateMaterial).c_str(), carriedReport.c_str());
             return adopted;
         }
 
@@ -5716,8 +5097,6 @@ namespace GakumasMod::Runtime {
             }
             g_gmiTransparentShaderHandle = UnityResolve::Invoke<Il2CppGCHandle>(
                 "il2cpp_gchandle_new", shader, false);
-            Log::InfoFmt("[ModAsset] Transparent shader ready: %s shader=%p name=\"%s\"",
-                Paths::Utf8(bundlePath).c_str(), shader, GetUnityObjectNameString(shader).c_str());
             return shader;
         }
 
@@ -5816,7 +5195,6 @@ namespace GakumasMod::Runtime {
                     : current->At(0);
             }
 
-            std::string report;
             bool hasBaked = false;
             for (const auto* transparent : wanted) {
                 const auto texture = LoadLocalModAssetFromBundle(
@@ -5883,13 +5261,6 @@ namespace GakumasMod::Runtime {
                 g_runtimeMaterialHandles.emplace_back(
                     UnityResolve::Invoke<Il2CppGCHandle>("il2cpp_gchandle_new", material, false));
                 expanded->At(static_cast<unsigned int>(transparent->materialSlot)) = material;
-                report += (report.empty() ? "" : ", ")
-                    + std::to_string(transparent->materialSlot) + ":" + transparent->assetName
-                    + " alpha=" + std::to_string(transparent->alpha)
-                    + " toonMaps=" + std::to_string(toonMaps)
-                    + " queue=" + std::to_string(queue)
-                    + (baked ? " baked=1" : " baked=0")
-                    + " props=" + std::to_string(transparent->extraFloats.size());
             }
 
             if (!SetRendererSharedMaterials(renderer, expanded)) {
@@ -5907,9 +5278,6 @@ namespace GakumasMod::Runtime {
                         item->materialSlot);
                 }
             }
-            Log::InfoFmt("[ModAsset] Applied transparent materials: %s renderer=%zu rendererName=\"%s\" slots=%zu->%zu [%s]",
-                replacement.sourceName.c_str(), rendererIndex, activeRendererName.c_str(),
-                currentCount, needed, report.c_str());
             return true;
         }
 
@@ -5948,22 +5316,8 @@ namespace GakumasMod::Runtime {
                     colorReplacement.a,
                 });
                 ++applied;
-                Log::InfoFmt("[ModAsset] Applied material color: %s renderer=%zu rendererName=\"%s\" slot=%d property=%s value=(%.3f,%.3f,%.3f,%.3f)",
-                    replacement.sourceName.c_str(),
-                    rendererIndex,
-                    activeRendererName.c_str(),
-                    colorReplacement.materialSlot,
-                    colorReplacement.propertyName.c_str(),
-                    colorReplacement.r,
-                    colorReplacement.g,
-                    colorReplacement.b,
-                    colorReplacement.a);
             }
 
-            if (applied > 0) {
-                Log::InfoFmt("[ModAsset] Material color replacement finished: %s renderer=%zu applied=%zu",
-                    replacement.sourceName.c_str(), rendererIndex, applied);
-            }
             return applied > 0;
         }
 
@@ -5997,19 +5351,8 @@ namespace GakumasMod::Runtime {
                 if (!material || !MaterialHasProperty(material, floatReplacement.propertyName)) continue;
                 Material_SetFloat(material, Il2cppString::New(floatReplacement.propertyName), floatReplacement.value);
                 ++applied;
-                Log::InfoFmt("[ModAsset] Applied material float: %s renderer=%zu rendererName=\"%s\" slot=%d property=%s value=%.3f",
-                    replacement.sourceName.c_str(),
-                    rendererIndex,
-                    activeRendererName.c_str(),
-                    floatReplacement.materialSlot,
-                    floatReplacement.propertyName.c_str(),
-                    floatReplacement.value);
             }
 
-            if (applied > 0) {
-                Log::InfoFmt("[ModAsset] Material float replacement finished: %s renderer=%zu applied=%zu",
-                    replacement.sourceName.c_str(), rendererIndex, applied);
-            }
             return applied > 0;
         }
 
@@ -6300,7 +5643,6 @@ namespace GakumasMod::Runtime {
             RestoreRendererPropertyBlockSnapshots(renderer, materialCount);
             std::lock_guard lock(g_materialOverrideMutex);
             g_rendererTextureOverrideCache.erase(renderer);
-            g_loggedPersistentRenderers.erase(renderer);
         }
 
         void ReleaseRuntimeMeshClone(void* mesh) {
@@ -6328,8 +5670,6 @@ namespace GakumasMod::Runtime {
                 Il2cppUtils::GetMethodPointer("UnityEngine.CoreModule.dll", "UnityEngine",
                     "Object", "Destroy", { "UnityEngine.Object" }));
             if (Object_Destroy) Object_Destroy(mesh);
-            Log::InfoFmt("[ModAsset] Released hot-applied mesh clone: mesh=%p destroyed=%d",
-                mesh, Object_Destroy ? 1 : 0);
         }
 
         // Put the vanilla textures back on whatever materials the renderer is
@@ -6386,9 +5726,6 @@ namespace GakumasMod::Runtime {
                         ++restored;
                     }
                 }
-                Log::InfoFmt(
-                    "[ModAsset] Restored original textures: renderer=%p slot=%u material=%p properties=%zu/%zu",
-                    renderer, static_cast<unsigned>(i), live, restored, entries.size());
             }
         }
 
@@ -6459,8 +5796,9 @@ namespace GakumasMod::Runtime {
                 RememberRendererPatch(std::move(p));
                 ++count;
             }
-            Log::InfoFmt("[ModAsset] Whole prefab undo mod=%s paired=%zu original=%zu replacement=%zu",
-                rule.modId.c_str(),count,before.size(),after.size());
+            if (count!=after.size() || count!=before.size())
+                Log::WarnFmt("[ModAsset] Incomplete whole-object undo mod=%s paired=%zu original=%zu replacement=%zu",
+                    rule.modId.c_str(),count,before.size(),after.size());
         }
 
         void SuspendNative(void* renderer,const ReversibleRendererPatch& patch) {
@@ -6778,51 +6116,21 @@ namespace GakumasMod::Runtime {
                 ApplyEnvelope(renderer, patch->originalEnvelope, nullptr);
                 ClearRuntimePropertyBlocks(renderer, patch->originalMaterials.size());
                 RefreshSkinnedMeshRendererState(renderer);
-                // The renderer is back on its original mesh, so let the clone
-                // this patch installed go.  The next ON clones a fresh one; a
-                // handle kept here is ~16 MB of Mod mesh leaked per toggle.
-                //
-                // But the clone is SHARED: the prefab and every actor instantiated from it
-                // reference the same Mesh.  Any renderer still holding it is left pointing at
-                // a destroyed mesh and draws nothing — the leading suspect for "the first
-                // actor built after OFF has no body at all".  Measure it before acting on it.
-                const auto target = patch->patchedRenderer;
-                const auto targetHoldsClone = target && liveRendererSet.contains(target)
-                    && GetSkinnedMeshRendererSharedMesh(target) == patch->patchedMesh;
                 if (!patch->nativePrefab) ReleaseRuntimeMeshClone(patch->patchedMesh);
-
-                // What the renderer actually looks like AFTER the restore.  "Hot-restored"
-                // alone says the code ran, not that the renderer is whole again — and the
-                // first actor rebuilt after OFF came back with no body at all, with zero log
-                // lines in between, so the damage is whatever this leaves behind.
-                // `isPatchTarget=1` means we just restored the PREFAB (the patch is registered
-                // on it), which is what every later actor gets instantiated from.
-                const auto boneArrayAfter = GetSkinnedMeshRendererBones(renderer);
-                const auto slotsAfter = reinterpret_cast<UnityArray<void*>*>(
-                    GetRendererSharedMaterials(renderer));
-                if (patch->nativePrefab && (GetSkinnedMeshRendererSharedMesh(renderer)!=patch->originalMesh ||
-                    !boneArrayAfter || boneArrayAfter->max_length!=patch->originalBoneNames.size() ||
-                    !slotsAfter || slotsAfter->max_length!=patch->originalMaterials.size())) {
-                    needsRebuild=true;
-                    RememberRendererPatch(*patch);
-                    Log::WarnFmt("[ModAsset] Native reload mod=%s reason=restore-readback",modId.c_str());
-                    continue;
+                if (patch->nativePrefab) {
+                    const auto boneArrayAfter = GetSkinnedMeshRendererBones(renderer);
+                    const auto slotsAfter = reinterpret_cast<UnityArray<void*>*>(
+                        GetRendererSharedMaterials(renderer));
+                    if ((GetSkinnedMeshRendererSharedMesh(renderer)!=patch->originalMesh ||
+                        !boneArrayAfter || boneArrayAfter->max_length!=patch->originalBoneNames.size() ||
+                        !slotsAfter || slotsAfter->max_length!=patch->originalMaterials.size())) {
+                        needsRebuild=true;
+                        RememberRendererPatch(*patch);
+                        Log::WarnFmt("[ModAsset] Native reload mod=%s reason=restore-readback",modId.c_str());
+                        continue;
+                    }
                 }
                 ++restoredCount;
-                Log::WarnFmt(
-                    "[ModAsset] Hot-restored renderer: mod=%s source=%s renderer=%s mesh=%s isPatchTarget=%d wasWearingOurArray=%d targetHeldClone=%d bones=%zu expectedBones=%zu slots=%zu expectedSlots=%zu root=%s",
-                    modId.c_str(),
-                    patch->sourceName.c_str(),
-                    GetUnityObjectNameString(renderer).c_str(),
-                    GetUnityObjectNameString(patch->originalMesh).c_str(),
-                    renderer == patch->patchedRenderer ? 1 : 0,
-                    wearsOurArray ? 1 : 0,
-                    targetHoldsClone ? 1 : 0,
-                    boneArrayAfter ? static_cast<size_t>(boneArrayAfter->max_length) : 0,
-                    patch->originalBoneNames.size(),
-                    slotsAfter ? static_cast<size_t>(slotsAfter->max_length) : 0,
-                    patch->originalMaterials.size(),
-                    GetUnityObjectNameString(GetSkinnedMeshRendererRootBone(renderer)).c_str());
             }
 
             return restoredCount;
@@ -6866,8 +6174,6 @@ namespace GakumasMod::Runtime {
                         Log::ErrorFmt("[BodyRamp] source=%s property=%s state=sync_failed", replacement.sourceName.c_str(), key);
                         return false;
                     }
-                    Log::NoticeFmt("[BodyRamp] source=%s cache=%s property=%s state=synced via=%s readback=ok",
-                        replacement.sourceName.c_str(), reused ? "hit" : "new", key, original ? "original" : "native_base");
                 }
             }
             // OFF consumes the live undo entries. Re-arm only their metadata on reuse.
@@ -6941,8 +6247,6 @@ namespace GakumasMod::Runtime {
                 void* appliedMesh = nullptr;
                 bool rendererMaterialApplied = false;
 
-                LogSkinnedMeshRendererDiagnostics(sourceName, pair.originalIndex, pair.originalRenderer, pair.modRenderer,
-                    originalMesh, sourceModMesh, "before");
 
                 if (sourceModMesh) {
                     const auto clonedModMesh = CloneUnityObject(sourceModMesh, sourceName, pair.originalIndex);
@@ -6954,8 +6258,6 @@ namespace GakumasMod::Runtime {
                     auto rendererReplacement = replacement;
                     if (!pair.skeletonAssetName.empty() && pair.skeletonAssetName != replacement.skeletonAssetName) {
                         rendererReplacement.skeletonAssetName = pair.skeletonAssetName;
-                        Log::InfoFmt("[ModAsset] Renderer uses its own skeleton sidecar: %s renderer=%zu asset=%s",
-                            sourceName.c_str(), pair.originalIndex, pair.skeletonAssetName.c_str());
                     }
                     const auto skinningOk = transformOk
                         && PatchModMeshSkinningToOriginalOrder(pair.originalRenderer, pair.modRenderer, originalMesh,
@@ -7063,16 +6365,9 @@ namespace GakumasMod::Runtime {
                         TrackBodyRamp(slots->At(0), originalMaterialSnapshot.front(), sourceName);
                     }
                     const auto subMeshes = GetMeshIntProperty(appliedMesh, "get_subMeshCount");
-                    std::string names;
-                    for (size_t index = 0; index < slotCount; ++index) {
-                        names += (names.empty() ? "" : ", ")
-                            + GetUnityObjectNameString(slots->At(static_cast<unsigned int>(index)));
-                    }
-                    Log::WarnFmt("[ModAsset] Renderer material slots vs mesh submeshes: %s renderer=%zu submeshes=%d slots=%zu unpainted=%d materials=[%s]",
-                        sourceName.c_str(), pair.originalIndex, subMeshes, slotCount,
-                        subMeshes > static_cast<int>(slotCount)
-                            ? subMeshes - static_cast<int>(slotCount) : 0,
-                        names.c_str());
+                    if (subMeshes > static_cast<int>(slotCount))
+                        Log::WarnFmt("[ModAsset] Missing material slots: %s renderer=%zu submeshes=%d slots=%zu",
+                            sourceName.c_str(), pair.originalIndex, subMeshes, slotCount);
                 }
                 // Property blocks only exist here to force our textures past a
                 // block the game was believed to own -- a theory since
@@ -7103,19 +6398,6 @@ namespace GakumasMod::Runtime {
                     reinterpret_cast<UnityArray<void*>*>(
                         GetRendererSharedMaterials(pair.originalRenderer)));
                 RefreshSkinnedMeshRendererState(pair.originalRenderer);
-                LogSkinnedMeshRendererDiagnostics(sourceName, pair.originalIndex, pair.originalRenderer, pair.modRenderer,
-                    currentOriginalMesh, appliedMesh ? appliedMesh : sourceModMesh, "after");
-
-                Log::InfoFmt("[ModAsset] SkinnedMeshRenderer pair processed: %s pair=%zu originalRenderer=%zu modRenderer=%zu originalName=\"%s\" modName=\"%s\" meshApplied=%d materials=%p replaceMaterials=%d",
-                    sourceName.c_str(),
-                    pairIndex,
-                    pair.originalIndex,
-                    pair.modIndex,
-                    GetUnityObjectNameString(pair.originalRenderer).c_str(),
-                    GetUnityObjectNameString(pair.modRenderer).c_str(),
-                    appliedMesh ? 1 : 0,
-                    modMaterials,
-                    replacement.replaceMaterials ? 1 : 0);
             }
 
             Log::InfoFmt("[ModAsset] SkinnedMeshRenderer replacement finished: %s originalRenderers=%zu replacementRenderers=%zu pairs=%zu meshApplied=%zu materialApplied=%zu textureApplied=%zu skippedMeshes=%zu",
@@ -7217,10 +6499,6 @@ namespace GakumasMod::Runtime {
                 }
                 if (reactivatedTargets > 0) {
                     ++refreshed;
-                    Log::InfoFmt(
-                        "[ModAsset] Hot-refreshed active character target: root=%s reactivatedTargets=%zu (新增摇物链需重新进入场景)",
-                        GetUnityObjectNameString(context.rootGameObject).c_str(),
-                        reactivatedTargets);
                 }
             }
             return refreshed;
@@ -7306,11 +6584,6 @@ namespace GakumasMod::Runtime {
             size_t applied = 0;
             for (const auto target : targets) {
                 if (ApplySkinnedMeshReplacement(target, modAsset, replacement, true)) ++applied;
-            }
-            for (const auto target : targets) {
-                Log::InfoFmt("[ModAsset] Hot reapply target: object=%p name=\"%s\"",
-                    target,
-                    GetUnityObjectNameString(target).c_str());
             }
             const auto refreshedRigs = refreshAnimationRigs
                 ? RefreshAnimationRigsAfterHotReapply(targets)
@@ -7520,13 +6793,6 @@ namespace GakumasMod::Runtime {
                     };
                     if (!Detail::RememberReapplyRendererIdentity(
                             identities, identity)) continue;
-                    Log::InfoFmt(
-                        "[ModAsset] Remembered hot-reapply identity: mod=%s source=%s renderer=\"%s\" mesh=%p depth=%d",
-                        replacement->modId.c_str(),
-                        identity.sourceName.c_str(),
-                        identity.rendererName.c_str(),
-                        identity.originalMesh,
-                        identity.sourceRootDepth);
                 }
             }
         }
@@ -7562,8 +6828,6 @@ namespace GakumasMod::Runtime {
                 GameObject_set_layer(gameObject, targetLayer);
                 ++moved;
             }
-            Log::WarnFmt("[ModAsset] Adopted layer from replaced asset: %s layer=%d moved=%zu",
-                sourceName.c_str(), targetLayer, moved);
         }
 
         // Same adoption as the mesh-patching path, but the renderer that keeps the result is
@@ -7623,6 +6887,7 @@ namespace GakumasMod::Runtime {
         // missing structural node or component class is a contract we have not taken over yet.
         void LogWholeObjectContractGap(void* originalAsset, void* modAsset,
             const std::string& sourceName) {
+            if (!Log::IsEnabled(Log::Level::Warn)) return;
             const auto transformClass = Il2cppUtils::GetClass(
                 "UnityEngine.CoreModule.dll", "UnityEngine", "Transform");
             const auto componentClass = Il2cppUtils::GetClass(
@@ -7677,6 +6942,7 @@ namespace GakumasMod::Runtime {
                 missingComponents += (missingComponents.empty() ? "" : ", ") + name;
             }
 
+            if (!structuralCount && missingComponents.empty()) return;
             Log::WarnFmt("[ModAsset] Whole-object contract gap: %s missingNodes=%zu missingComponentClasses=[%s] nodes=[%s] costumeRigBonesSkipped=%zu",
                 sourceName.c_str(), structuralCount,
                 missingComponents.empty() ? "none" : missingComponents.c_str(),
@@ -7714,8 +6980,6 @@ namespace GakumasMod::Runtime {
                     reinterpret_cast<UnityResolve::UnityType::Transform*>(transform));
             }
 
-            std::string grown;
-            std::string deltaReport;
             size_t count = 0;
             for (const auto candidate :
                 reinterpret_cast<UnityResolve::UnityType::GameObject*>(originalAsset)
@@ -7768,17 +7032,8 @@ namespace GakumasMod::Runtime {
                 transform->SetLocalPosition(rotated);
                 transform->SetLocalRotation(MultiplyQuaternion(correction, source->GetLocalRotation()));
                 transform->SetLocalScale(source->GetLocalScale());
-                const auto dot = std::fabs(hostDelta.w);
-                deltaReport += (deltaReport.empty() ? "" : ", ") + name + ":"
-                    + std::to_string(static_cast<int>(
-                        2.0f * std::acos(dot > 1.0f ? 1.0f : dot) * 57.2957795f)) + "deg";
                 ours.emplace(name, transform);
-                grown += (grown.empty() ? "" : ", ") + name;
                 ++count;
-            }
-            if (count) {
-                Log::WarnFmt("[ModAsset] Grew missing socket nodes from replaced asset: %s count=%zu nodes=[%s] hostRestDelta=[%s]",
-                    sourceName.c_str(), count, grown.c_str(), deltaReport.c_str());
             }
             return count;
         }
@@ -7792,12 +7047,6 @@ namespace GakumasMod::Runtime {
             BundleUse use(*replacement);
             if (!use.acquired) return originalResult;
 
-            Log::InfoFmt("[ModAsset] Replacement hit: %s -> %s mod=%s part=%s priority=%d",
-                sourceName.c_str(),
-                replacement->assetName.c_str(),
-                replacement->modName.c_str(),
-                replacement->part.c_str(),
-                replacement->priority);
             const auto modAsset = LoadLocalModReplacementAsset(*replacement);
             if (!modAsset) {
                 Log::ErrorFmt("[ModAsset] Replacement failed, keeping original asset: %s", sourceName.c_str());
@@ -7805,7 +7054,6 @@ namespace GakumasMod::Runtime {
             }
 
             if (replacement->attachToOriginal) {
-                g_nativeChainValidation = true;
                 replacement->attachAsset = modAsset;
                 replacement->attachSourceMeshes.clear();
                 const auto originalGo = reinterpret_cast<UnityResolve::UnityType::GameObject*>(originalResult);
@@ -7817,9 +7065,6 @@ namespace GakumasMod::Runtime {
                             replacement->attachSourceMeshes.emplace_back(mesh);
                     }
                 }
-                Log::InfoFmt("[ModAsset] Armed native chain subtree for live actor attach: %s original=%p originalName=%s subtree=%p sourceMeshes=%zu",
-                    sourceName.c_str(), originalResult, GetUnityObjectNameString(originalResult).c_str(), modAsset,
-                    replacement->attachSourceMeshes.size());
                 return originalResult;
             }
 
@@ -7845,7 +7090,6 @@ namespace GakumasMod::Runtime {
                     Log::ErrorFmt("[ModAsset] Native base failed, keeping original: %s", sourceName.c_str());
                     return originalResult;
                 }
-                g_nativeChainValidation = true;
                 replacement->preparedBase = base;
                 replacement->preparedSource = modAsset;
                 LogWholeObjectContractGap(originalResult, base, sourceName);
@@ -7870,40 +7114,11 @@ namespace GakumasMod::Runtime {
                 RememberWholePrefab(originalResult,modAsset,*replacement);
                 // Runs last so the gap it reports is what is left AFTER the adaptation.
                 LogWholeObjectContractGap(originalResult, modAsset, sourceName);
-                g_nativeChainValidation = true;
-                Log::InfoFmt("[ModAsset] Replaced asset by whole-object validation path: %s original=%p replacement=%p",
-                    sourceName.c_str(), originalResult, modAsset);
-                // Prefab-side deserialization check: did il2cpp deserialize our chain +
-                // dynamic bones WITH fields (rootBones populated, damping non-zero)?
-                // Answers "component identity + field data OK" without waiting for
-                // scene instantiation.
-                if (const auto go = reinterpret_cast<UnityResolve::UnityType::GameObject*>(modAsset)) {
-                    const auto chainClass = FindClassByName("ActorSwingChain");
-                    const auto boneClass = FindClassByName("ActorSwingDynamicBone");
-                    if (chainClass && boneClass) {
-                        const auto chains = go->GetComponentsInChildren<void*>(chainClass, true);
-                        const auto bones = go->GetComponentsInChildren<void*>(boneClass, true);
-                        int rootBonesSize = -1;
-                        if (!chains.empty()) {
-                            if (const auto rb = chainClass->GetValue<UnityResolve::UnityType::List<void*>*>(chains.front(), "rootBones"))
-                                rootBonesSize = rb->size;
-                        }
-                        float damping = -1.f;
-                        if (!bones.empty()) {
-                            if (const auto f = boneClass->Get<UnityResolve::Field>("damping"))
-                                damping = *reinterpret_cast<float*>(reinterpret_cast<std::uintptr_t>(bones.front()) + f->offset);
-                        }
-                        Log::InfoFmt("[ModAsset] whole-object prefab check: chains=%zu dynamicBones=%zu rootBones=%d damping=%.3f",
-                            chains.size(), bones.size(), rootBonesSize, damping);
-                    }
-                }
                 return modAsset;
             }
 
             if (ToLowerAscii(replacement->typeName) == "gameobject") {
                 if (ApplySkinnedMeshReplacement(originalResult, modAsset, *replacement)) {
-                    Log::InfoFmt("[ModAsset] Replaced asset in-place: %s original=%p replacementSource=%p",
-                        sourceName.c_str(), originalResult, modAsset);
                     return originalResult;
                 }
 
@@ -7911,8 +7126,6 @@ namespace GakumasMod::Runtime {
                 return originalResult;
             }
 
-            Log::InfoFmt("[ModAsset] Replaced asset by return value: %s original=%p replacement=%p replacementType=%s",
-                sourceName.c_str(), originalResult, modAsset, GetUnityObjectClassName(modAsset));
             return modAsset;
         }
 
@@ -7920,7 +7133,6 @@ namespace GakumasMod::Runtime {
             auto result = AssetBundle_LoadAsset_Orig(self, name, type);
             if (name) {
                 const auto assetName = name->ToString();
-                LogAssetTrace("AssetBundle.LoadAsset_Internal", assetName, result, type);
                 result = ReplaceLocalModAssetIfNeeded(result, assetName);
             }
             return result;
@@ -7930,7 +7142,6 @@ namespace GakumasMod::Runtime {
             auto result = AssetBundle_LoadAssetAsync_Orig(self, name, type);
             if (result && name) {
                 const auto assetName = name->ToString();
-                LogAssetTrace("AssetBundle.LoadAssetAsync_Internal", assetName, result, type);
                 std::lock_guard lock(g_historyMutex);
                 // 必须覆盖：request 指针会被复用，而 emplace 遇到已存在的 key 是**不写**的
                 // —— 上一条没被消费掉的记录会让新请求顶着旧资源名走替换。
@@ -7954,7 +7165,6 @@ namespace GakumasMod::Runtime {
             auto result = AssetBundleRequest_GetResult_Orig(self);
             const auto name = TakeRequestName(self);
             if (!name.empty()) {
-                LogAssetTrace("AssetBundleRequest.GetResult", name, result);
                 result = ReplaceLocalModAssetIfNeeded(result, name);
             }
             return result;
@@ -7964,7 +7174,6 @@ namespace GakumasMod::Runtime {
             const auto name = TakeRequestName(self);
             auto result = AssetBundleRequest_get_asset_Orig(self);
             if (!name.empty()) {
-                LogAssetTrace("AssetBundleRequest.get_asset", name, result);
                 result = ReplaceLocalModAssetIfNeeded(result, name);
             }
             return result;
@@ -8136,8 +7345,6 @@ namespace GakumasMod::Runtime {
 
             if (Renderer_SetPropertyBlockMaterialIndex_Orig
                 && g_rendererSetPropertyBlockMaterialIndexMethod) {
-                size_t restoredSnapshots = 0;
-                size_t clearedRuntimeSlots = 0;
                 for (size_t index = 0; index < materialCount; ++index) {
                     const auto materialIndex = static_cast<int>(index);
                     if (const auto snapshot = snapshots.find(materialIndex);
@@ -8147,7 +7354,6 @@ namespace GakumasMod::Runtime {
                             snapshot->second.empty ? nullptr : snapshot->second.block,
                             materialIndex,
                             g_rendererSetPropertyBlockMaterialIndexMethod->address);
-                        ++restoredSnapshots;
                     }
                     else if (runtimeOwnedSlots.contains(materialIndex)) {
                         Renderer_SetPropertyBlockMaterialIndex_Orig(
@@ -8155,15 +7361,7 @@ namespace GakumasMod::Runtime {
                             nullptr,
                             materialIndex,
                             g_rendererSetPropertyBlockMaterialIndexMethod->address);
-                        ++clearedRuntimeSlots;
                     }
-                }
-                if (restoredSnapshots > 0 || clearedRuntimeSlots > 0) {
-                    Log::InfoFmt(
-                        "[ModAsset] Hot-restored material property blocks: renderer=%s snapshots=%zu clearedRuntimeSlots=%zu",
-                        GetUnityObjectNameString(renderer).c_str(),
-                        restoredSnapshots,
-                        clearedRuntimeSlots);
                 }
             }
 
@@ -8245,37 +7443,6 @@ namespace GakumasMod::Runtime {
                 ApplyPersistentTextureOverridesToSlot(
                     renderer, slotOverrides, true);
             }
-            if (!rendererOverrides.empty()) {
-                bool firstApplication = false;
-                {
-                    std::lock_guard lock(g_materialOverrideMutex);
-                    firstApplication = g_loggedPersistentRenderers.emplace(renderer).second;
-                }
-                if (firstApplication) {
-                    Log::InfoFmt("[ModAsset] Persistent material textures active: renderer=%p name=\"%s\" slots=%zu",
-                        renderer,
-                        GetUnityObjectNameString(renderer).c_str(),
-                        rendererOverrides.size());
-                }
-                return;
-            }
-            // Diagnostic complement: a body renderer the game is submitting
-            // property blocks for while carrying no registered overrides is a
-            // different instance from the one hot reapply patched.  That single
-            // fact separates "the commit landed on the wrong object" from "the
-            // commit landed but its content is wrong".
-            const auto name = GetUnityObjectNameString(renderer);
-            if (name.rfind("Geo_", 0) != 0) return;
-            bool firstReport = false;
-            {
-                std::lock_guard lock(g_materialOverrideMutex);
-                firstReport = g_loggedUnmanagedRenderers.emplace(renderer).second;
-            }
-            if (firstReport) {
-                Log::InfoFmt("[ModAsset] Property block on unmanaged renderer: renderer=%p name=\"%s\"",
-                    renderer,
-                    name.c_str());
-            }
         }
 
         void Renderer_SetPropertyBlock_Hook(void* self, void* properties, void* methodInfo) {
@@ -8315,8 +7482,6 @@ namespace GakumasMod::Runtime {
         // when the managed Renderer setters are used.
         void* (*Renderer_SetSharedMaterials_Orig)(void*, void*, void*) = nullptr;
         void* (*Renderer_SetMaterials_Orig)(void*, void*, void*) = nullptr;
-        std::unordered_set<void*> g_loggedMaterialAssignments{};
-        std::unordered_set<void*> g_loggedMaterialRestorations{};
 
         // Re-impose the mod material array the game just replaced.  Confirmed
         // 2026-08-02: after a hot reapply the game calls set_sharedMaterials on
@@ -8350,7 +7515,6 @@ namespace GakumasMod::Runtime {
             void* methodInfo = nullptr) {
             if (!renderer || t_restoringMaterials || t_internalMaterialAssignment) return;
 
-            const auto rendererOverrides = CollectRendererTextureOverrides(renderer);
             std::vector<ReversibleRendererPatch> patches;
             {
                 std::lock_guard lock(g_reversiblePatchMutex);
@@ -8389,24 +7553,6 @@ namespace GakumasMod::Runtime {
                     : matched->patchedMaterialKeys;
             }
 
-            if (!rendererOverrides.empty()) {
-                bool firstReport = false;
-                {
-                    std::lock_guard lock(g_materialOverrideMutex);
-                    firstReport = g_loggedMaterialAssignments.emplace(renderer).second;
-                }
-                if (firstReport) {
-                    Log::InfoFmt(
-                        "[ModAsset] Materials reassigned on renderer with overrides: renderer=%p name=\"%s\" via=%s registryMatch=%d matchScore=%d slots=%zu patches=%zu",
-                        renderer,
-                        GetUnityObjectNameString(renderer).c_str(),
-                        setter,
-                        matched ? 1 : 0,
-                        bestScore,
-                        patched.size(),
-                        patches.size());
-                }
-            }
             if (patched.empty()) return;
             auto incoming = reinterpret_cast<UnityArray<void*>*>(assignedMaterials);
             if (incoming && incoming->max_length && !patched.empty() && matched
@@ -8441,20 +7587,6 @@ namespace GakumasMod::Runtime {
             {
                 std::lock_guard lock(g_materialOverrideMutex);
                 g_rendererTextureOverrideCache.erase(renderer);
-            }
-            bool firstReport = false;
-            {
-                std::lock_guard lock(g_materialOverrideMutex);
-                firstReport = g_loggedMaterialRestorations.emplace(renderer).second;
-            }
-            if (firstReport) {
-                Log::InfoFmt(
-                    "[ModAsset] Restored mod materials after the game reassigned them: renderer=%p name=\"%s\" via=%s slots=%zu matchScore=%d",
-                    renderer,
-                    GetUnityObjectNameString(renderer).c_str(),
-                    setter,
-                    patched.size(),
-                    bestScore);
             }
         }
 
@@ -8495,28 +7627,10 @@ namespace GakumasMod::Runtime {
 
         void Material_SetTexture_Hook(
             void* self, const int propertyId, void* texture, void* methodInfo) {
-            bool overridden = false;
             for (const auto& overrideEntry : GetRegisteredMaterialTextureOverrides(self)) {
                 if (overrideEntry.propertyId == propertyId) {
                     texture = overrideEntry.texture;
-                    overridden = true;
                     break;
-                }
-            }
-            // Diagnostic: the game writing textures onto a material we patched is
-            // the remaining candidate for "hot reapply looks wrong until a page
-            // switch".  Renderer.SetPropertyBlock was ruled out -- it never fires
-            // for these renderers.
-            if (overridden) {
-                bool firstReport = false;
-                {
-                    std::lock_guard lock(g_materialOverrideMutex);
-                    firstReport = g_loggedGameTextureWrites.emplace(self).second;
-                }
-                if (firstReport) {
-                    Log::InfoFmt("[ModAsset] Game set texture on a patched material: material=%p propertyId=%d",
-                        self,
-                        propertyId);
                 }
             }
             Material_SetTexture_Orig(self, propertyId, texture, methodInfo);
@@ -8566,7 +7680,6 @@ namespace GakumasMod::Runtime {
             return Il2cppUtils::GetMethodPointer("UnityEngine.AssetBundleModule.dll", "UnityEngine", "AssetBundleRequest", "get_asset");
         }
 
-        std::atomic_bool g_bridgeTickObserved{};
 
 
         // The actor's own LateUpdate: the game's Animator, its animation jobs (IK, joint
@@ -8577,9 +7690,6 @@ namespace GakumasMod::Runtime {
         void CampusActorController_LateUpdate_Hook(void* self, void* methodInfo) {
             if (CampusActorController_LateUpdate_Orig) {
                 CampusActorController_LateUpdate_Orig(self, methodInfo);
-            }
-            if (!g_bridgeTickObserved.exchange(true)) {
-                Log::InfoFmt("[ModAsset][EXPERIMENT] Animation bridge tick observed: self=%p", self);
             }
             RefreshBodyRamp(self);
             DriveSourceProxyBridges(self);
@@ -8595,85 +7705,6 @@ namespace GakumasMod::Runtime {
             return method ? method->function : nullptr;
         }
 
-        // BUILDMODEL PROBE — observes only, changes nothing.
-        //
-        // `VLActorController.BuildModel(IEnumerable<GameObject>)` runs BEFORE the game builds
-        // the skeleton: it is the point where `GetHumanDescription` / `InitializeData` turn
-        // the given part prefabs into `_boneInfos`, a Humanoid Avatar and the swing drivers.
-        // Handing it OUR prefab there means the game retargets onto our skeleton with Unity's
-        // own Humanoid machinery — one skeleton instead of two, which is what would delete
-        // the hand-written bridge, the head socket, the hip translation and the colliders /
-        // prop anchors sitting on the wrong rig.
-        //
-        // The one thing that cannot be read off the dump is the CONCRETE collection handed
-        // in (the signature is an interface), and whether its elements can be rewritten in
-        // place.  So: log the type and the contents once, decide after.
-        void CampusActorController_BuildModel_Hook(void* self, void* resources, void* methodInfo) {
-            static std::atomic_bool observed{};
-            if (!observed.exchange(true)) {
-                std::string contents;
-                if (const auto array = reinterpret_cast<UnityArray<void*>*>(resources)) {
-                    // Only meaningful if it really is an array; the class name below is what
-                    // says whether to trust it.
-                    const auto count = static_cast<size_t>(array->max_length);
-                    for (size_t index = 0; index < count && index < 16; ++index) {
-                        contents += (contents.empty() ? "" : ", ")
-                            + GetUnityObjectNameString(array->At(static_cast<unsigned int>(index)));
-                    }
-                }
-                Log::WarnFmt("[ModAsset][EXPERIMENT] BuildModel observed: self=%p selfType=%s resources=%p resourcesType=%s asArray=[%s]",
-                    self, GetUnityObjectClassName(self), resources,
-                    GetUnityObjectClassName(resources), contents.c_str());
-            }
-            if (CampusActorController_BuildModel_Orig) {
-                CampusActorController_BuildModel_Orig(self, resources, methodInfo);
-            }
-        }
-
-        void* ResolveCampusActorControllerBuildModelHookAddress() {
-            // The override lives on the GENERIC `VLDefaultActorController<TModelParts,
-            // TDescriptor, TIDescriptor>`, which IL2CPP names `VLDefaultActorController` with
-            // a backtick and arity — so exact-name lookup silently found the non-generic
-            // subclass instead, which does not declare BuildModel, and the search fell all
-            // the way through to the base.  Hooking a base whose override the game actually
-            // calls installs a hook that can never fire: the first probe logged
-            // "resolved on VLActorController" and then never observed a single call.
-            //
-            // Prefix scan, most-derived first, and every candidate is logged — the class list
-            // is the ground truth about what the runtime really contains.
-            UnityResolve::Method* chosen = nullptr;
-            std::string chosenName;
-            std::string candidates;
-            for (const auto assembly : UnityResolve::assembly) {
-                if (!assembly) continue;
-                for (const auto klass : assembly->classes) {
-                    if (!klass) continue;
-                    if (!klass->name.starts_with("CampusActorController")
-                        && !klass->name.starts_with("VLDefaultActorController")
-                        && !klass->name.starts_with("VLActorController")) {
-                        continue;
-                    }
-                    const auto method = FindMethodByNameAndArgCount(klass, "BuildModel", 1);
-                    candidates += (candidates.empty() ? "" : ", ") + klass->name
-                        + (method && method->function ? "(BuildModel)" : "(-)");
-                    if (!method || !method->function) continue;
-                    // Most derived wins: Campus > VLDefault > VLActor.
-                    const auto rank = [](const std::string& name) {
-                        if (name.starts_with("CampusActorController")) return 2;
-                        if (name.starts_with("VLDefaultActorController")) return 1;
-                        return 0;
-                    };
-                    if (!chosen || rank(klass->name) > rank(chosenName)) {
-                        chosen = method;
-                        chosenName = klass->name;
-                    }
-                }
-            }
-            Log::WarnFmt("[ModAsset][EXPERIMENT] BuildModel candidates: [%s] chosen=%s",
-                candidates.c_str(), chosenName.empty() ? "none" : chosenName.c_str());
-            return chosen ? chosen->function : nullptr;
-        }
-
         void* ResolveCampusActorAnimationRigRegisterBonesHookAddress() {
             const auto rigClass = FindClassByName("CampusActorAnimationRig");
             const auto method = rigClass
@@ -8682,116 +7713,12 @@ namespace GakumasMod::Runtime {
             return method ? method->function : nullptr;
         }
 
-        // Two managed methods can resolve to one native function, and MinHook
-        // reports the second as ALREADY_CREATED.  That surfaced as an error
-        // every session for Renderer.set_materials while the earlier
-        // set_sharedMaterials hook was already covering both callers -- the
-        // shared hook body only mislabels which setter it logs.  Skipping is
-        // correct; both addresses are now logged so the pairing is provable
-        // from mod-plugin.log rather than assumed.
-        // ---- VLActorGBuffer 探针（只读，不改任何渲染状态）--------------------------------
-        //
-        // VL 中间件里「G-buffer 阶段的半透明角色件」整套都在：_forwardTagId +
-        // _transparentFilteringSettings + ExecuteTransparent，队列区间 GBufferTransparentRange
-        // 还被特意从普通透明区间里让开（2501~2700 vs 2701 起）。但 iOS 3.2.3 那份二进制里
-        // ExecuteTransparent 零调用者 —— PC 这一版是否也一样，靠这个探针实测：
-        //   * ExecuteTransparent 会触发 → 这条路本来就活着，我们只要把队列和 tag 配对；
-        //   * 从不触发           → 是死代码，需要在 ExecuteBase 之后转发调用它。
-        // 顺便把四个 ShaderTagId 的真实字符串和透明筛选设置的头部打出来，省掉所有猜测。
-        using VLExecuteBaseFn = void (*)(void*, void*, void*, bool);
         using VLExecuteTransparentFn = void (*)(void*, void*, void*);
-        VLExecuteBaseFn VLActorGBuffer_ExecuteBase_Orig{};
-        VLExecuteTransparentFn VLActorGBuffer_ExecuteTransparent_Orig{};
-        std::atomic<int> g_vlTransparentCalls{ 0 };
-        bool g_vlProbeDumped = false;
-
-        std::string DescribeShaderTagId(void* instance, UnityResolve::Class* klass, const char* fieldName) {
-            const auto field = klass ? klass->Get<UnityResolve::Field>(fieldName) : nullptr;
-            if (!field || !instance) return std::string(fieldName) + "=<no field>";
-            const auto slot = reinterpret_cast<int*>(
-                reinterpret_cast<std::uintptr_t>(instance) + field->offset);
-            static auto ShaderTagId_get_name = Il2cppUtils::GetMethod(
-                "UnityEngine.CoreModule.dll", "UnityEngine.Rendering", "ShaderTagId", "get_name", {}, true);
-            std::string text = std::string(fieldName) + "(+0x" + [&] {
-                char buf[8]; snprintf(buf, sizeof(buf), "%X", static_cast<unsigned>(field->offset)); return std::string(buf);
-            }() + ")=id:" + std::to_string(*slot);
-            if (ShaderTagId_get_name) {
-                if (const auto name = ShaderTagId_get_name->Invoke<Il2cppString*>(slot)) {
-                    text += " \"" + name->ToString() + "\"";
-                }
-            }
-            return text;
-        }
-
-        void DumpVLActorGBufferOnce(void* instance) {
-            if (g_vlProbeDumped) return;
-            g_vlProbeDumped = true;
-            const auto klass = Il2cppUtils::GetClass(
-                "Unity.RenderPipelines.Universal.Runtime.dll", "VL.Rendering", "VLActorGBuffer");
-            if (!klass) {
-                Log::Error("[VLProbe] VLActorGBuffer class not found.");
-                return;
-            }
-            for (const char* name : { "_actorTagId", "_hairTagId", "_outlineTagId", "_forwardTagId" }) {
-                Log::InfoFmt("[VLProbe] %s", DescribeShaderTagId(instance, klass, name).c_str());
-            }
-            // FilteringSettings 开头就是 RenderQueueRange{lower, upper} + layerMask + renderingLayerMask
-            for (const char* name : { "_baseFilteringSettings", "_transparentFilteringSettings" }) {
-                const auto field = klass->Get<UnityResolve::Field>(name);
-                if (!field) { Log::InfoFmt("[VLProbe] %s=<no field>", name); continue; }
-                const auto words = reinterpret_cast<int*>(
-                    reinterpret_cast<std::uintptr_t>(instance) + field->offset);
-                Log::InfoFmt("[VLProbe] %s(+0x%X) queue=[%d,%d] layerMask=0x%X renderingLayerMask=0x%X",
-                    name, static_cast<unsigned>(field->offset), words[0], words[1],
-                    static_cast<unsigned>(words[2]), static_cast<unsigned>(words[3]));
-            }
-            // 队列分档（VLRenderQueue 是静态类，直接调 getter）
-            for (const char* getter : { "get_GBufferTransparentRange", "get_TransparentRange",
-                                        "get_DownscaleTransparentRange" }) {
-                if (const auto method = Il2cppUtils::GetMethod(
-                        "Unity.RenderPipelines.Universal.Runtime.dll", "VL", "VLRenderQueue", getter, {}, true)) {
-                    const auto range = method->Invoke<LocalRenderQueueRange>();
-                    Log::InfoFmt("[VLProbe] VLRenderQueue.%s = [%d, %d]", getter + 4, range.lowerBound, range.upperBound);
-                }
-            }
-        }
-
-        void VLActorGBuffer_ExecuteBase_Hook(void* self, void* context, void* renderingData, bool useMotionVector) {
-            DumpVLActorGBufferOnce(self);
-            VLActorGBuffer_ExecuteBase_Orig(self, context, renderingData, useMotionVector);
-        }
-
-        void VLActorGBuffer_ExecuteTransparent_Hook(void* self, void* context, void* renderingData) {
-            const auto count = ++g_vlTransparentCalls;
-            if (count == 1 || count == 100 || count == 1000) {
-                Log::InfoFmt("[VLProbe] VLActorGBuffer.ExecuteTransparent FIRED (第 %d 次) self=%p"
-                    " —— 这条原生半透明通路本来就活着", count, self);
-            }
-            VLActorGBuffer_ExecuteTransparent_Orig(self, context, renderingData);
-        }
-
-
-        // VLDeferredPass —— IDA 给的静态链路是
-        //   VLSRPRenderer → VLDeferredPass.Execute → RenderActor → VLActorGBuffer.ExecuteBase(UniversalGBufferActor)。
-        // 上面 ExecuteBase 那个探针整局零命中，但它可能被 AOT 内联吞掉，光凭它不能定案。
-        // Execute 是 override（走虚表，必有独立函数体），拿它当「与内联无关」的判据；
-        // RenderActor 再把「角色那一支跑没跑」单独分出来。两个都只读、只转发。
         using VLDeferredExecuteFn = void (*)(void*, void*, void*);
         VLDeferredExecuteFn VLDeferredPass_Execute_Orig{};
         VLDeferredExecuteFn VLDeferredPass_RenderActor_Orig{};
-        std::atomic<int> g_vlDeferredExecuteCalls{ 0 };
-        std::atomic<int> g_vlDeferredRenderActorCalls{ 0 };
-
-        void LogProbeFired(const char* what, std::atomic<int>& counter, void* self) {
-            if (const auto n = ++counter; n == 1 || n == 300) {
-                Log::InfoFmt("[VLProbe] %s FIRED（第 %d 次）self=%p", what, n, self);
-            }
-        }
-
         // 管线自己传的 renderingData 里就有当前相机 —— 从这里取才不会拿错。
-        // 先把 RenderingData / CameraData 的字段布局打一次（偏移随版本变，别写死）。
         void* g_currentCamera = nullptr;
-        bool g_renderingDataDumped = false;
         float g_pipelineView[16]{};
         float g_pipelineProj[16]{};
         bool g_pipelineMatricesValid = false;
@@ -8818,39 +7745,18 @@ namespace GakumasMod::Runtime {
             if (cameraOff >= 0) g_currentCamera = *reinterpret_cast<void**>(camData + cameraOff);
             if (!g_pipelineMatricesValid) {
                 g_pipelineMatricesValid = true;
-                Log::InfoFmt("[VLDoF] 管线相机=\"%s\"  view[12..14]=%.3f %.3f %.3f  proj[0]=%.3f",
-                    g_currentCamera ? GetUnityObjectNameString(g_currentCamera).c_str() : "<null>",
-                    g_pipelineView[12], g_pipelineView[13], g_pipelineView[14], g_pipelineProj[0]);
             }
-        }
-
-        void DumpRenderingDataLayoutOnce(void* renderingData) {
-            if (g_renderingDataDumped) return;
-            g_renderingDataDumped = true;
-            for (const char* name : { "RenderingData", "CameraData" }) {
-                const auto klass = Il2cppUtils::GetClass(
-                    "Unity.RenderPipelines.Universal.Runtime.dll", "UnityEngine.Rendering.Universal", name);
-                if (!klass) { Log::ErrorFmt("[VLDoF] %s 类没找到", name); continue; }
-                for (const auto field : klass->fields) {
-                    if (!field || field->static_field) continue;
-                    Log::InfoFmt("[VLDoF] %s.%s +0x%X", name, field->name.c_str(),
-                        static_cast<unsigned>(field->offset));
-                }
-            }
-            (void)renderingData;
         }
 
         // 实现在下面的后景深区（那里才有 FindMethodExact / 绘制清单），这里先声明
         void PatchDepthSnapshot(void* deferredPass, void** contextPtr);
 
         void VLDeferredPass_Execute_Hook(void* self, void* context, void* renderingData) {
-            DumpRenderingDataLayoutOnce(renderingData);
             CachePipelineMatrices(renderingData);
             // 抓帧证实：插在 RenderActor 之后时命令落在 G-buffer 的 native render pass 内部，
             // SetRenderTarget 被静默忽略，深度写进了角色 MRT 而不是快照。改在 Execute 开头做 ——
             // 那时深度预pass 已经结束（快照内容就绪）、蒙皮结果也在，而且还没进 render pass。
             PatchDepthSnapshot(self, &context);
-            LogProbeFired("VLDeferredPass.Execute", g_vlDeferredExecuteCalls, self);
             VLDeferredPass_Execute_Orig(self, context, renderingData);
         }
 
@@ -8871,7 +7777,7 @@ namespace GakumasMod::Runtime {
         }
 
         constexpr int kGmiTransparentQueueLow = 2400;   // 和深度认领那趟共用同一个 renderQueue
-        void* g_vlExecuteTransparentEntry{};        // 已装钩子的入口，调它顺带打探针日志
+        void* g_vlExecuteTransparentEntry{};
         std::atomic<int> g_vlForwardedCalls{ 0 };
 
         void ForwardExecuteTransparentIfEnabled(void* deferredPass, void* context, void* renderingData) {
@@ -8941,83 +7847,12 @@ namespace GakumasMod::Runtime {
         }
 
         void VLDeferredPass_RenderActor_Hook(void* self, void* context, void* renderingData) {
-            LogProbeFired("VLDeferredPass.RenderActor", g_vlDeferredRenderActorCalls, self);
-            // ExecuteBase 被 AOT 内联的话，那边的 dump 永远不触发；从 RenderActor 手里
-            // 直接取 _actorGBuffer 实例来 dump，一样能拿到 tag id 和 _baseFilteringSettings
-            // 的队列区间 —— 后者直接决定 renderQueue=2400 会不会被这一趟收走。
-            if (self && !g_vlProbeDumped) {
-                const auto klass = Il2cppUtils::GetClass(
-                    "Unity.RenderPipelines.Universal.Runtime.dll", "VL.Rendering", "VLDeferredPass");
-                const auto field = klass ? klass->Get<UnityResolve::Field>("_actorGBuffer") : nullptr;
-                if (field) {
-                    if (const auto gbuffer = *reinterpret_cast<void**>(
-                            reinterpret_cast<std::uintptr_t>(self) + field->offset)) {
-                        Log::InfoFmt("[VLProbe] VLDeferredPass._actorGBuffer=%p —— 下面这组是它的配置", gbuffer);
-                        DumpVLActorGBufferOnce(gbuffer);
-                    }
-                }
-            }
             VLDeferredPass_RenderActor_Orig(self, context, renderingData);
             ForwardExecuteTransparentIfEnabled(self, context, renderingData);
         }
 
-        // ---- DoF 之后画半透明件：先只读探针 -------------------------------------------
-        //
-        // 方案：不再跟延迟管线抢 RT0.z / RT1（那条路的代价见 research 文档 5.14/5.15），
-        // 改成在**景深之后、bloom 之前**把部件画上去。那个时刻底下的场景已经被景深处理过，
-        // 透过薄纱看到的地板该虚还是虚（物理正确），而纱本身不会被糊。
-        // 顺带真实深度缓冲还在，能正常 ZTest —— 一直没解决的「飘带浮到人物正面」也一并解决。
-        //
-        // 关键：DoF 和 Bloom 在**同一个 pass 的同一次 Execute 里**，RenderPassEvent 插不进去：
-        //   VLPostProcessPass.Render(cmd, ref renderingData)
-        //     ├─ DoVLDOF(cmd, source, destination, ref cameraData)
-        //     ├─ SetupVLDiffusion(...)
-        //     ├─ SetupVLBloom(cmd, source, ...)
-        //     └─ SetupVLParaffin / SetupVLVirtualEffect / RenderFinalPass
-        // 所以只能钩进去。DoVLDOF 的签名正好把 cmd 和 destination（景深之后的颜色目标）都给了我们，
-        // 渲染目标绑定权在自己手上 —— 之前那个 dsv=NULL 的老问题在这里不存在。
-        //
-        // 这一版**只打日志**，不改任何渲染。要确认三件事：
-        //   ① DoVLDOF 每帧命中吗（它返回 bool，景深关掉的场景可能根本不调）；
-        //   ② SetupVLBloom 是不是更可靠的兜底钩子点；
-        //   ③ VLPostProcessPass 上哪个字段是深度句柄（下一步 SetRenderTarget 要用）。
-        using VLDoDofFn = bool (*)(void*, void*, void*, void*, void*);
         using VLSetupBloomFn = void (*)(void*, void*, void*, void*, void*);
-        VLDoDofFn VLPostProcessPass_DoVLDOF_Orig{};
         VLSetupBloomFn VLPostProcessPass_SetupVLBloom_Orig{};
-        std::atomic<int> g_vlDofCalls{ 0 };
-        std::atomic<int> g_vlBloomCalls{ 0 };
-        bool g_vlPostFieldsDumped = false;
-
-        void DumpVLPostProcessFieldsOnce() {
-            if (g_vlPostFieldsDumped) return;
-            g_vlPostFieldsDumped = true;
-            const auto klass = Il2cppUtils::GetClass(
-                "Unity.RenderPipelines.Universal.Runtime.dll", "VL.Rendering.Internal", "VLPostProcessPass");
-            if (!klass) { Log::Error("[VLDoF] VLPostProcessPass class not found"); return; }
-            // 只打和「深度 / 源 / 目标」有关的字段，全打会刷屏（这个类字段极多）
-            Log::InfoFmt("[VLDoF] VLPostProcessPass parent=%s", klass->parent.c_str());
-            for (const auto field : klass->fields) {
-                if (!field) continue;
-                const auto& n = field->name;
-                if (n.find("epth") == std::string::npos && n.find("ource") == std::string::npos
-                    && n.find("estination") == std::string::npos && n.find("arget") == std::string::npos
-                    && n.find("amera") == std::string::npos) continue;
-                Log::InfoFmt("[VLDoF] VLPostProcessPass.%s +0x%X%s", n.c_str(),
-                    static_cast<unsigned>(field->offset), field->static_field ? " (static)" : "");
-            }
-        }
-
-        bool VLPostProcessPass_DoVLDOF_Hook(void* self, void* cmd, void* source, void* destination, void* cameraData) {
-            const auto ret = VLPostProcessPass_DoVLDOF_Orig(self, cmd, source, destination, cameraData);
-            if (const auto n = ++g_vlDofCalls; n == 1 || n == 300) {
-                DumpVLPostProcessFieldsOnce();
-                Log::InfoFmt("[VLDoF] DoVLDOF FIRED（第 %d 次）self=%p cmd=%p source=%p destination=%p 返回=%s",
-                    n, self, cmd, source, destination, ret ? "true" : "false");
-            }
-            return ret;
-        }
-
         // 按参数类型精确挑重载 —— UnityResolve 的 Get<Method> 匹配失败会兜底返回第一个同名方法
         // （参数个数都不查），CoreUtils.SetRenderTarget 有七八个重载，靠不住。
         UnityResolve::Method* FindMethodExact(const char* assembly, const char* ns, const char* klassName,
@@ -9355,134 +8190,13 @@ namespace GakumasMod::Runtime {
         }
 
         void VLPostProcessPass_SetupVLBloom_Hook(void* self, void* cmd, void* source, void* bloom, void* starStreak) {
-            if (const auto n = ++g_vlBloomCalls; n == 1 || n == 300) {
-                Log::InfoFmt("[VLDoF] SetupVLBloom FIRED（第 %d 次）self=%p cmd=%p source=%p", n, self, cmd, source);
-            }
             DrawAfterDof(cmd, source);          // 先把部件画进 source，再让 bloom 从它取样
             DrawGmiBakedTransparency(self, cmd, source);
             VLPostProcessPass_SetupVLBloom_Orig(self, cmd, source, bloom, starStreak);
         }
 
 
-        // 「当前渲染器是谁、它排了哪些 pass」各打一次。
-        // 判 VLSRPRenderer / VLDeferredPass 在不在场，比逐个方法下钩子省一次重启；
-        // 而且入队在调用链上游，内联影响不到它。
-        std::set<std::string> g_vlSeenEnqueues;
 
-        void DumpEnqueueOnce(void* renderer, const char* passName) {
-            if (!renderer || !passName || g_vlSeenEnqueues.size() > 64) return;  // ponytail: 64 行只是防刷屏
-            const auto klass = Il2cppUtils::get_class_from_instance(renderer);
-            const auto rname = klass ? UnityResolve::Invoke<const char*>("il2cpp_class_get_name", klass) : nullptr;
-            auto line = std::string(rname ? rname : "<unknown>") + " ← " + passName;
-            if (!g_vlSeenEnqueues.insert(line).second) return;
-            Log::InfoFmt("[VLProbe] 入队 %s", line.c_str());
-        }
-
-
-        // VLActorTransparentPass —— 中间件给「角色半透明件」准备的完整通路：
-        // Execute 里连着三趟 DrawRenderers（_prePassTagId → _shaderTagIds(3个) → _outlineTagId），
-        // 筛选队列 [0,2500]，RenderPassEvent=400（天空盒之后、普通透明之前）。
-        // 那个时机场景色缓冲已经完整，混合天然正确；前置那趟又能解决景深取错深度。
-        // 这个探针只读：确认它在学马跑不跑，并把五个 tag 的真实字符串打出来。
-        using VLTransparentExecuteFn = void (*)(void*, void*, void*);
-        VLTransparentExecuteFn VLActorTransparentPass_Execute_Orig{};
-        std::atomic<int> g_vlActorTransparentCalls{ 0 };
-        bool g_vlActorTransparentDumped = false;
-
-
-        // tag id 是运行时按注册顺序分配的，反查名字最省事的办法：拿已知候选名各构造一个
-        // ShaderTagId，看谁的 id 撞上 VLActorTransparentPass 里那几个（85~89）。
-        void DumpShaderTagIdTable() {
-            static bool done = false;
-            if (done) return;
-            done = true;
-            const auto klass = Il2cppUtils::GetClass(
-                "UnityEngine.CoreModule.dll", "UnityEngine.Rendering", "ShaderTagId");
-            if (!klass || !klass->address) { Log::Error("[VLProbe] ShaderTagId class not found"); return; }
-            const auto ctor = UnityResolve::Invoke<void*>(
-                "il2cpp_class_get_method_from_name", klass->address, ".ctor", 1);
-            if (!ctor) { Log::Error("[VLProbe] ShaderTagId..ctor(string) not found"); return; }
-            static const char* const kNames[] = {
-                "UniversalForward", "UniversalForwardOnly", "UniversalForwardOutline",
-                "UniversalForwardPerformance", "UniversalGBuffer", "UniversalGBufferActor",
-                "UniversalGBufferActorHair", "UniversalGBufferOutline", "UniversalGBufferPreDepth",
-                "UniversalGBufferVirtualEffect", "UniversalGBufferVirtualHair",
-                "UniversalGBufferVirtualOutline", "SRPDefaultUnlit", "DepthOnly", "DepthNormals",
-                "MotionVectors",
-                // VLActorTransparentPass 独占的那一族（metadata 字面量表里连着放的）
-                "VLActorTransparent", "VLActorTransparentZPrePass",
-                "VLActorCoverTransparent", "VLActorCoverZPrePass",
-                "VLActorCoverZPrePassTransparent", "VLActorCoverAlphaFillPass",
-                "VLActorTransparentOutline", "VLActorOutline", "VLActorCoverOutline",
-                // _forwardTagId=id:60 还没认领，下面这几个是候选
-                "VLActorForward", "UniversalGBufferActorForward", "UniversalForwardActor",
-                "VLActorGBufferForward", "UniversalGBufferForward", "GBufferTransparent",
-                "UniversalGBufferActorTransparent", "VLActorGBufferTransparent",
-                // 从 PC 的 global-metadata 里捞出来的、字面量表里真实存在又还没试过的
-                "VLActor", "VLActorCover", "Universal2D", "UniversalMaterialType",
-            };
-            for (const auto name : kNames) {
-                int id = 0;
-                void* args[1] = { Il2cppString::New(name) };
-                void* exc = nullptr;
-                UnityResolve::Invoke<void*>("il2cpp_runtime_invoke", ctor, &id, args, &exc);
-                if (exc) continue;
-                Log::InfoFmt("[VLProbe] ShaderTagId \"%s\" = id:%d%s", name, id,
-                    (id >= 85 && id <= 89) ? "   <<< 命中 VLActorTransparentPass" : "");
-            }
-        }
-
-        void DumpVLActorTransparentOnce(void* instance) {
-            if (g_vlActorTransparentDumped) return;
-            g_vlActorTransparentDumped = true;
-            DumpShaderTagIdTable();
-            const auto klass = Il2cppUtils::GetClass(
-                "Unity.RenderPipelines.Universal.Runtime.dll", "VL.Rendering", "VLActorTransparentPass");
-            if (!klass) { Log::Error("[VLProbe] VLActorTransparentPass class not found."); return; }
-            for (const char* name : { "_prePassTagId", "_outlineTagId" }) {
-                Log::InfoFmt("[VLProbe] TransparentPass %s", DescribeShaderTagId(instance, klass, name).c_str());
-            }
-            // _shaderTagIds 是 List<ShaderTagId>：读 _items 数组 + _size
-            if (const auto field = klass->Get<UnityResolve::Field>("_shaderTagIds")) {
-                const auto list = *reinterpret_cast<void**>(
-                    reinterpret_cast<std::uintptr_t>(instance) + field->offset);
-                if (list) {
-                    const auto items = *reinterpret_cast<void**>(
-                        reinterpret_cast<std::uintptr_t>(list) + 0x10);
-                    const auto size = *reinterpret_cast<int*>(
-                        reinterpret_cast<std::uintptr_t>(list) + 0x18);
-                    static auto ShaderTagId_get_name = Il2cppUtils::GetMethod(
-                        "UnityEngine.CoreModule.dll", "UnityEngine.Rendering", "ShaderTagId", "get_name", {}, true);
-                    for (int i = 0; i < size && i < 8 && items; ++i) {
-                        const auto slot = reinterpret_cast<int*>(
-                            reinterpret_cast<std::uintptr_t>(items) + 0x20 + 4 * i);
-                        std::string text = "id:" + std::to_string(*slot);
-                        if (ShaderTagId_get_name) {
-                            if (const auto name = ShaderTagId_get_name->Invoke<Il2cppString*>(slot)) {
-                                text += " \"" + name->ToString() + "\"";
-                            }
-                        }
-                        Log::InfoFmt("[VLProbe] TransparentPass _shaderTagIds[%d] = %s", i, text.c_str());
-                    }
-                }
-            }
-            if (const auto field = klass->Get<UnityResolve::Field>("_filteringSettings")) {
-                const auto words = reinterpret_cast<int*>(
-                    reinterpret_cast<std::uintptr_t>(instance) + field->offset);
-                Log::InfoFmt("[VLProbe] TransparentPass _filteringSettings(+0x%X) queue=[%d,%d] layerMask=0x%X renderingLayerMask=0x%X",
-                    static_cast<unsigned>(field->offset), words[0], words[1],
-                    static_cast<unsigned>(words[2]), static_cast<unsigned>(words[3]));
-            }
-        }
-
-        void VLActorTransparentPass_Execute_Hook(void* self, void* context, void* renderingData) {
-            const auto count = ++g_vlActorTransparentCalls;
-            if (count == 1) {
-                Log::Info("[VLProbe] VLActorTransparentPass.Execute FIRED —— 原生角色半透明通路是活的");
-                DumpVLActorTransparentOnce(self);
-            }
-            VLActorTransparentPass_Execute_Orig(self, context, renderingData);
-        }
 
 
         // ---- 实验：把中间件的 VLActorTransparentPass 塞进当前渲染器 ----------------------
@@ -9563,7 +8277,6 @@ namespace GakumasMod::Runtime {
             if (SetEvent) SetEvent->Invoke<void>(instance, passEvent);
             Log::InfoFmt("[VLPass] VLActorTransparentPass 实例已创建 instance=%p layerMask=-1 renderPassEvent=%s",
                 instance, SetEvent ? std::to_string(passEvent).c_str() : "400(改不了)");
-            DumpVLActorTransparentOnce(instance);
             return instance;
         }
 
@@ -9578,7 +8291,6 @@ namespace GakumasMod::Runtime {
             // 只在 Campus 自己的角色 pass 入队之后补塞一次，避免每次调用都塞、也保证时机在角色渲染那一组里
             const auto klass = Il2cppUtils::get_class_from_instance(pass);
             const auto name = klass ? UnityResolve::Invoke<const char*>("il2cpp_class_get_name", klass) : nullptr;
-            DumpEnqueueOnce(renderer, name);
             if (!name || std::string_view(name) != "CampusActorRenderPass") return;
 
             g_vlLastRenderer = renderer;
@@ -9684,11 +8396,6 @@ namespace GakumasMod::Runtime {
             }
             if (std::find(g_hookTargets.begin(), g_hookTargets.end(), target)
                 != g_hookTargets.end()) {
-                Log::InfoFmt(
-                    "[ModAsset] Hook target already covered, skipped: %s target=%p"
-                    " (shares its native function with an earlier hook)",
-                    name,
-                    target);
                 return true;
             }
             if (const auto status = MH_CreateHook(target, hook, reinterpret_cast<void**>(original)); status != MH_OK) {
@@ -9701,14 +8408,13 @@ namespace GakumasMod::Runtime {
                 return false;
             }
             g_hookTargets.push_back(target);
-            Log::InfoFmt("[ModAsset] Hook installed: %s target=%p", name, target);
             return true;
         }
 
         // 半透明路线（research/transparent-material-2026-08-18.md）的只读探针。
         // 烘焙半透明依赖这里的 SetupVLBloom / VLDeferredPass / RenderPlanarReflection 钩子，
         // 所以无条件安装；没有材质声明 _GmiBakedAfterDof 时它们只是每 300 帧记一行探针日志。
-        void InstallVLProbeHooks() {
+        void InstallRenderingHooks() {
             {
                 // 每面镜子一次。补绘接在它返回之后 —— 那时反射 VP 和图集 RT 还没被恢复。
                 if (const auto m = FindMethodExact("Unity.RenderPipelines.Universal.Runtime.dll",
@@ -9720,31 +8426,10 @@ namespace GakumasMod::Runtime {
                         reinterpret_cast<void*>(GmiRenderPlanarReflectionHook), &g_gmiRenderPlanarOrig);
                 } else Log::Error("[GmiReflection] PlanarReflectionUtility.RenderPlanarReflection 没找到，镜面补绘不启用");
             }
-            // 只读探针，失败不影响任何既有功能
-            if (const auto method = Il2cppUtils::GetMethod(
-                    "Unity.RenderPipelines.Universal.Runtime.dll", "VL.Rendering", "VLActorGBuffer",
-                    "ExecuteBase", {}, true)) {
-                InstallHook("VLActorGBuffer.ExecuteBase(probe)", method->function,
-                    reinterpret_cast<void*>(VLActorGBuffer_ExecuteBase_Hook),
-                    &VLActorGBuffer_ExecuteBase_Orig);
-            }
-            else {
-                Log::Error("[VLProbe] VLActorGBuffer.ExecuteBase not found —— 这一版的类名或签名变了");
-            }
-            if (const auto method = Il2cppUtils::GetMethod(
-                    "Unity.RenderPipelines.Universal.Runtime.dll", "VL.Rendering.Internal", "VLPostProcessPass",
-                    "DoVLDOF", {}, true)) {
-                InstallHook("VLPostProcessPass.DoVLDOF(probe)", method->function,
-                    reinterpret_cast<void*>(VLPostProcessPass_DoVLDOF_Hook),
-                    &VLPostProcessPass_DoVLDOF_Orig);
-            }
-            else {
-                Log::Error("[VLDoF] VLPostProcessPass.DoVLDOF not found —— 类名/命名空间可能变了");
-            }
             if (const auto method = Il2cppUtils::GetMethod(
                     "Unity.RenderPipelines.Universal.Runtime.dll", "VL.Rendering.Internal", "VLPostProcessPass",
                     "SetupVLBloom", {}, true)) {
-                InstallHook("VLPostProcessPass.SetupVLBloom(probe)", method->function,
+                InstallHook("VLPostProcessPass.SetupVLBloom", method->function,
                     reinterpret_cast<void*>(VLPostProcessPass_SetupVLBloom_Hook),
                     &VLPostProcessPass_SetupVLBloom_Orig);
             }
@@ -9754,22 +8439,24 @@ namespace GakumasMod::Runtime {
             if (const auto method = Il2cppUtils::GetMethod(
                     "Unity.RenderPipelines.Universal.Runtime.dll", "VL.Rendering", "VLDeferredPass",
                     "Execute", {}, true)) {
-                InstallHook("VLDeferredPass.Execute(probe)", method->function,
+                InstallHook("VLDeferredPass.Execute", method->function,
                     reinterpret_cast<void*>(VLDeferredPass_Execute_Hook),
                     &VLDeferredPass_Execute_Orig);
             }
             else {
-                Log::Error("[VLProbe] VLDeferredPass.Execute not found");
+                Log::Error("[Rendering] VLDeferredPass.Execute not found");
             }
-            if (const auto method = Il2cppUtils::GetMethod(
-                    "Unity.RenderPipelines.Universal.Runtime.dll", "VL.Rendering", "VLDeferredPass",
-                    "RenderActor", {}, true)) {
-                InstallHook("VLDeferredPass.RenderActor(probe)", method->function,
-                    reinterpret_cast<void*>(VLDeferredPass_RenderActor_Hook),
-                    &VLDeferredPass_RenderActor_Orig);
-            }
-            else {
-                Log::Error("[VLProbe] VLDeferredPass.RenderActor not found");
+            if (VLGBufferTransparentSwitchOn()) {
+                if (const auto method = Il2cppUtils::GetMethod(
+                        "Unity.RenderPipelines.Universal.Runtime.dll", "VL.Rendering", "VLDeferredPass",
+                        "RenderActor", {}, true)) {
+                    InstallHook("VLDeferredPass.RenderActor", method->function,
+                        reinterpret_cast<void*>(VLDeferredPass_RenderActor_Hook),
+                        &VLDeferredPass_RenderActor_Orig);
+                }
+                else {
+                    Log::Error("[Rendering] VLDeferredPass.RenderActor not found");
+                }
             }
             if (VLTransparentPassSwitchOn()) {
                 if (const auto method = Il2cppUtils::GetMethod(
@@ -9792,32 +8479,21 @@ namespace GakumasMod::Runtime {
                     Log::Error("[VLPass] ScriptableRenderer.EnqueuePass 找不到，实验不启用");
                 }
             }
-            if (const auto method = Il2cppUtils::GetMethod(
-                    "Unity.RenderPipelines.Universal.Runtime.dll", "VL.Rendering", "VLActorTransparentPass",
-                    "Execute", {}, true)) {
-                InstallHook("VLActorTransparentPass.Execute(probe)", method->function,
-                    reinterpret_cast<void*>(VLActorTransparentPass_Execute_Hook),
-                    &VLActorTransparentPass_Execute_Orig);
-            }
-            else {
-                Log::Error("[VLProbe] VLActorTransparentPass.Execute not found");
-            }
-            if (const auto method = Il2cppUtils::GetMethod(
-                    "Unity.RenderPipelines.Universal.Runtime.dll", "VL.Rendering", "VLActorGBuffer",
-                    "ExecuteTransparent", {}, true)) {
-                InstallHook("VLActorGBuffer.ExecuteTransparent(probe)", method->function,
-                    reinterpret_cast<void*>(VLActorGBuffer_ExecuteTransparent_Hook),
-                    &VLActorGBuffer_ExecuteTransparent_Orig);
-                g_vlExecuteTransparentEntry = method->function;
-            }
-            else {
-                Log::Error("[VLProbe] VLActorGBuffer.ExecuteTransparent not found");
+            if (VLGBufferTransparentSwitchOn()) {
+                if (const auto method = Il2cppUtils::GetMethod(
+                        "Unity.RenderPipelines.Universal.Runtime.dll", "VL.Rendering", "VLActorGBuffer",
+                        "ExecuteTransparent", {}, true)) {
+                    g_vlExecuteTransparentEntry = method->function;
+                }
+                else {
+                    Log::Error("[Rendering] VLActorGBuffer.ExecuteTransparent not found");
+                }
             }
         }
 
         bool InstallHooks() {
             bool ok = true;
-            InstallVLProbeHooks();
+            InstallRenderingHooks();
             ok &= InstallHook("AssetBundle.LoadAsset_Internal",
                 ResolveAssetBundleLoadAssetHookAddress(),
                 reinterpret_cast<void*>(AssetBundle_LoadAsset_Hook),
@@ -9839,15 +8515,6 @@ namespace GakumasMod::Runtime {
                     target,
                     reinterpret_cast<void*>(CampusActorAnimationRig_RegisterBones_Hook),
                     &CampusActorAnimationRig_RegisterBones_Orig);
-            }
-            if (const auto target = ResolveCampusActorControllerBuildModelHookAddress()) {
-                ok &= InstallHook("CampusActorController.BuildModel",
-                    target,
-                    reinterpret_cast<void*>(CampusActorController_BuildModel_Hook),
-                    &CampusActorController_BuildModel_Orig);
-            }
-            else {
-                Log::Warn("[ModAsset][EXPERIMENT] BuildModel unavailable; the one-skeleton route cannot be probed here.");
             }
             if (const auto target = ResolveCampusActorControllerLateUpdateHookAddress()) {
                 ok &= InstallHook("CampusActorController.LateUpdate",
@@ -9912,103 +8579,6 @@ namespace GakumasMod::Runtime {
         }
     }
 
-    // Diagnostic only.  Five rounds of fixes guessed at what replaces the Mod
-    // colours between "hot ON" and "back on the home screen"; none of them ever
-    // established what is actually attached to the renderer drawing the body at
-    // that moment.  This reads it back: which live renderer carries the patched
-    // mesh, whether its material array is still ours, and whether the textures
-    // we wrote are still bound.  Main thread only -- called from the mod menu.
-    void AuditLivePatches(const char* reason) {
-        if (!Log::IsEnabled(Log::Level::Info)) return;
-        const auto label = reason && *reason ? reason : "audit";
-
-        std::vector<ReversibleRendererPatch> patches;
-        {
-            std::lock_guard lock(g_reversiblePatchMutex);
-            patches = g_reversibleRendererPatches;
-        }
-        if (patches.empty()) {
-            Log::InfoFmt("[ModAudit] %s: no registered renderer patches.", label);
-            return;
-        }
-
-        const auto rendererClass = Il2cppUtils::GetClass(
-            "UnityEngine.CoreModule.dll", "UnityEngine", "SkinnedMeshRenderer");
-        if (!rendererClass) return;
-        const auto liveRenderers = rendererClass->FindObjectsByType<void*>();
-
-        for (const auto& patch : patches) {
-            size_t withPatchedMesh = 0;
-            size_t withOriginalMesh = 0;
-            for (const auto renderer : liveRenderers) {
-                if (!renderer || !IsNativeObjectAlive(renderer)) continue;
-                const auto mesh = GetSkinnedMeshRendererSharedMesh(renderer);
-                const bool patchedMesh = patch.patchedMesh && mesh == patch.patchedMesh;
-                const bool originalMesh = patch.originalMesh && mesh == patch.originalMesh;
-                if (patchedMesh) ++withPatchedMesh;
-                if (originalMesh) ++withOriginalMesh;
-                if (!patchedMesh && !originalMesh && renderer != patch.patchedRenderer) continue;
-
-                std::string slots;
-                const auto materials = reinterpret_cast<UnityArray<void*>*>(
-                    GetRendererSharedMaterials(renderer));
-                for (std::uintptr_t i = 0; materials && i < materials->max_length; ++i) {
-                    const auto material = materials->At(static_cast<unsigned int>(i));
-                    const bool isModSlot = i < patch.patchedMaterials.size()
-                        && material == patch.patchedMaterials[i];
-                    const bool isOriginalSlot = i < patch.originalMaterials.size()
-                        && material == patch.originalMaterials[i];
-                    bool isPrivate = false;
-                    {
-                        std::lock_guard lock(g_materialOverrideMutex);
-                        isPrivate = g_privateMaterials.contains(material);
-                    }
-                    size_t overrides = 0;
-                    size_t boundTextures = 0;
-                    for (const auto& entry : GetRegisteredMaterialTextureOverrides(material)) {
-                        ++overrides;
-                        if (GetMaterialTexture(material, entry.propertyId) == entry.texture) {
-                            ++boundTextures;
-                        }
-                    }
-                    slots += Log::Format(
-                        " [%u]=%p mod=%d original=%d private=%d textures=%zu/%zu%s",
-                        static_cast<unsigned>(i), material,
-                        isModSlot ? 1 : 0, isOriginalSlot ? 1 : 0, isPrivate ? 1 : 0,
-                        boundTextures, overrides,
-                        DescribeMaterialState(material).c_str());
-                }
-
-                Log::InfoFmt(
-                    "[ModAudit] %s: mod=%s source=%s renderer=%p registered=%p same=%d name=\"%s\" mesh=%p patchedMesh=%d originalMesh=%d slots=%s",
-                    label,
-                    patch.modId.c_str(),
-                    patch.sourceName.c_str(),
-                    renderer,
-                    patch.patchedRenderer,
-                    renderer == patch.patchedRenderer ? 1 : 0,
-                    GetUnityObjectNameString(renderer).c_str(),
-                    mesh,
-                    patchedMesh ? 1 : 0,
-                    originalMesh ? 1 : 0,
-                    slots.c_str());
-            }
-
-            // Complementary half: a patch whose mesh is nowhere in the live set
-            // is the interesting case, and only a line that prints on zero hits
-            // can prove it.
-            Log::InfoFmt(
-                "[ModAudit] %s: mod=%s source=%s renderer=%s liveRenderers=%zu withPatchedMesh=%zu withOriginalMesh=%zu",
-                label,
-                patch.modId.c_str(),
-                patch.sourceName.c_str(),
-                patch.rendererName.c_str(),
-                liveRenderers.size(),
-                withPatchedMesh,
-                withOriginalMesh);
-        }
-    }
-
     bool NeedsActorReload(const std::string& modId) {
         return !modId.empty() && pendingActorReload==modId;
     }
@@ -10037,8 +8607,6 @@ namespace GakumasMod::Runtime {
         }
         if (detectOriginal) return original>0;
         const bool ok=enabled ? patched>0 && original==0 : original>0 && patched==0;
-        Log::InfoFmt("[ModAsset] Actor reload verified=%d mod=%s enabled=%d original=%zu patched=%zu",
-            ok,modId.c_str(),enabled,original,patched);
         return ok;
     }
 
@@ -10276,9 +8844,6 @@ namespace GakumasMod::Runtime {
             g_materialTextureOverrides.clear();
             g_rendererTextureOverrideCache.clear();
             g_privateMaterials.clear();
-            g_loggedPersistentRenderers.clear();
-            g_loggedMaterialAssignments.clear();
-            g_loggedMaterialRestorations.clear();
         }
         {
             std::lock_guard lock(g_reversiblePatchMutex);
