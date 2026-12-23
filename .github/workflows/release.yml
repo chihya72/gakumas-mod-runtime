@@ -6,6 +6,8 @@ on:
       - main
     tags:
       - "v*"
+      # RC packages are uploaded as GitHub prereleases separately.
+      - "!v*-rc.*"
   workflow_dispatch:
 
 permissions:
