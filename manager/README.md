@@ -10,10 +10,16 @@
 4. 底部栏复制当前 OutGameFooter 的 Canvas。返回关闭本页，主页、帮助和全局菜单请求交回客户端。返回后不重载设置，不恢复或改写游戏偏好。
 5. 页面退出时销毁独立根节点，释放本次打开保留的托管句柄。模板结构不匹配时停止构建，保留正常菜单。
 
+## 切换与重载
+
+列表副标题显示角色和原版服装或发型名称。未穿戴的目标在下次加载时应用。切换当前目标时，整对象和物理融合 MOD 优先在同一角色上恢复网格、骨骼和材质。需要重建时，主页和换装预览使用各自的角色加载接口。只有尝试重载后仍未通过检查才提示重新进入换装。配置错误和写入失败会单独显示。
+
 ## 验证
 
 [控件检查工具](tools/check_native_screen.py) 使用 UnityPy 读取本机 DMM 游戏数据，参数为 gakumas_Data 目录。离线检查覆盖资源路径、原生类、开关时间轴和底部栏结构。原生组件的动画、声音和异步回调需要在客户端验收。
 
 将配置的 logLevel 设为 info 后，在 `gakumas-mod\mod-manager.log` 查找 `native view prepared`、`native manager ready`、`native tab selected` 和 `native manager closed`。模型与渲染仍记录在 mod-plugin.log。
+
+在 mod-plugin.log 中，`hotInstances` 表示直接更新的实例数，`sameActor` 表示在原角色上恢复的实例数。两者为零时先确认是否穿戴目标，再查 `Actor reload verified=1` 判断异步重建是否通过网格检查。仅凭开关保存成功无法确认画面已切换。
 
 具体步骤见 [UI 验收](docs/UI_FLOW.md)。

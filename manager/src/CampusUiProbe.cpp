@@ -569,15 +569,6 @@ namespace GakumasModManager {
             return result;
         }
 
-        std::string TargetDetailPrefix(
-            const ModCategory category,
-            const std::string& targetDisplayText) {
-            const auto prompt = category == ModCategory::Costume
-                ? "在换装中选择："
-                : "在发型中选择：";
-            return std::string(prompt) + "\n" + targetDisplayText;
-        }
-
         bool IsSettledStatus(const std::string& status) {
             return status == "启用中" || status == "已关闭";
         }
@@ -585,7 +576,7 @@ namespace GakumasModManager {
         std::string RowDetailText(
             const std::string& detailPrefix,
             const std::string& status) {
-            return IsSettledStatus(status)
+            return status.empty() || IsSettledStatus(status)
                 ? detailPrefix
                 : detailPrefix + "\n" + status;
         }
@@ -1422,7 +1413,7 @@ namespace GakumasModManager {
             if (Install(g_menuPresenter->Get<UnityResolve::Method>("SetEvent"),
                     reinterpret_cast<void*>(&SetEventHook),
                     reinterpret_cast<void**>(&g_setEventOriginal), "MenuPresenter.SetEvent"))
-                Log("Mod menu: RC5 native6 async controls installed.");
+                Log("Mod menu: RC5 native7 async controls installed.");
         }
     }
 

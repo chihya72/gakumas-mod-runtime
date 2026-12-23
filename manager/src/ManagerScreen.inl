@@ -18,6 +18,7 @@ struct NativeView {
     int situation{};
     ModToggleBinding* reloading{};
     ULONGLONG retryAt{}, verifyUntil{};
+    bool reloadStarted{};
     bool waitingForIdle{}, recovered{};
     ULONGLONG deadline{};
     void *emptyTitle[2]{}, *emptyDetail[2]{};
@@ -285,7 +286,7 @@ bool BuildRows(int index, void* rowTemplate,const MasterCatalog& catalog,
         }
         const auto& item=items[i];
         auto target=ResolveGameTarget(item,catalog);
-        auto prefix=TargetDetailPrefix(item.category,target.displayText);
+        const auto& prefix=target.displayText;
         SetCampusText(title,item.title,"mod title");
         SetCampusText(detail,RowDetailText(prefix,item.statusText),"mod detail");
         ConfigureTitleAutoSize(title);
@@ -616,10 +617,6 @@ void LeaveNative(NativeView::Action action) {
 
 // A vanilla actor has no graft skeleton. Only the game's scene owner
 // can replace that actor. Do not edit actor dictionaries or call save APIs.
-void ReloadStatus(ModToggleBinding& row,const char* status) {
-    SetCampusText(row.statusText,RowDetailText(row.detailPrefix,status),"actor reload status");
-    LogF("Mod menu: actor refresh mod=%s status=%s",row.modId.c_str(),status);
-}
 
 void* ActorScreen(void* origin) {
     auto current=origin;
@@ -637,7 +634,14 @@ void* ActorScreen(void* origin) {
 
 void FinishActorReload(bool ok) {
     auto& v=g_view;
-    ReloadStatus(*v.reloading,ok ? "角色网格已更新" : "未确认生效，请重新进入换装");
+    auto& row=*v.reloading;
+    if (!ok && v.reloadStarted)
+        ok=GakumasMod::Runtime::VerifyActorReload(row.modId,row.enabled);
+    const bool failed=v.reloadStarted && !ok;
+    SetCampusText(row.statusText,RowDetailText(row.detailPrefix,
+        failed ? "重载失败，请重新进入换装" : ""),"actor reload status");
+    LogF("Mod menu: actor refresh mod=%s started=%d verified=%d",row.modId.c_str(),v.reloadStarted,ok);
+    v.reloadStarted=false;
     GakumasMod::Runtime::AuditLivePatches("after actor reload");
     v.homeManager=v.reloadTask=nullptr;
     v.reloading=nullptr;
@@ -692,6 +696,7 @@ void StartActorReload() {
         v.homeManager=Hold(manager);
         if (!v.homeManager) return;
         Run(manager,"TryCancelTapReactionCancellationToken");
+        v.reloadStarted=true;
         if (!Run(manager,"DestroyActor",{&v.situation})) return;
         task=Call(load,manager,{&v.situation,&token},"recreate current home actor");
     } else if (!std::strcmp(screen,"CostumeSelectScreenPresenter")) {
@@ -711,6 +716,7 @@ void StartActorReload() {
             if (ManagedStringValue(o,g_costumeHeadGetId,"head key")==headId) { head=o; break; }
         if (!body || !head) return;
         bool idle=true;
+        v.reloadStarted=true;
         task=Call(FindMethodOnObject(controller,"CreateActorAsync",4),controller,
             {body,head,&idle,&token},"recreate current preview actor");
     } else {
@@ -729,7 +735,7 @@ void RequestActorReload(ModToggleBinding& row) {
     v.deadline=GetTickCount64()+4000;
     bool input=false;
     Run(v.gate,"set_interactable",{&input});
-    ReloadStatus(row,"正在重新加载角色");
+    LogF("Mod menu: actor refresh requested mod=%s",row.modId.c_str());
 }
 
 void PollActorReload() {
