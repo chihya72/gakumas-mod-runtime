@@ -39,7 +39,13 @@ def check(data):
         if not set(fields).issubset(classes[t][1]):
             raise ValueError(f'Unexpected fields in {t}')
     for typ, names in {
-        'Campus.Common.UI.CampusSimpleTab': ['UpdateAllPageStates()', 'InitializeAsync(ct)'],
+        'Campus.Common.UI.CampusSimpleTab': ['InitializeAsync(ct)', 'OpenByIndexAsync(index, ct)'],
+        'Campus.Common.UI.CampusSimpleTabController': ['Dispose()'],
+        'Campus.OutGame.OutGameScenePresenter': ['get_FooterPresenter()'],
+        'Qua.UI.WindowPresenterBase': ['get_TopNode()'],
+        'Cysharp.Threading.Tasks.UniTask': ['GetAwaiter()'],
+        'System.Threading.CancellationTokenSource': ['get_Token()', 'Cancel()', 'Dispose()'],
+        'Campus.Common.Extensions.CanvasGroupExtensions': ['static DOFadeBlocking(canvasGroup, alpha, duration)'],
         'Campus.OutGame.OutGameFooterView': ['get_BackButton()', 'get_HomeButton()'],
         'Campus.Common.MenuView': ['get_CloseButton()'],
         'Qua.UI.ButtonBase': ['OnClickedHandler()'],

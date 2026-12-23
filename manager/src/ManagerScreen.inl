@@ -2,9 +2,9 @@
 // from an active settings screen. The instance root stays inactive until
 // the configuration pages have been removed and both data sets are bound.
 struct NativeUi {
-    void *settingView{}, *gameClass{}, *gameType{}, *rect{}, *tab{}, *page{}, *tabButton{}, *group{},
+    void *sceneType{}, *cancelClass{}, *gameClass{}, *gameType{}, *rect{}, *tab{}, *page{}, *tabButton{}, *group{},
         *toggle{}, *button{}, *canvas{}, *title{}, *transition{}, *canvasGroup{};
-    const void *load{}, *add{}, *setParent{}, *child{}, *count{}, *setName{},
+    const void *fade{}, *load{}, *add{}, *setParent{}, *child{}, *count{}, *setName{},
         *setTitle{}, *getPosition{}, *getPivot{}, *getRect{}, *layout{}, *switchSet{}, *switchDisabled{};
 } uiApi;
 
@@ -12,18 +12,16 @@ struct NativeView {
     void *root{}, *tab{}, *title{}, *group{}, *footer{}, *canvas{}, *bar{},
         *home{}, *help{}, *back{}, *menu{}, *content[2]{}, *buttons[2]{};
     std::vector<void*> handles;
-    void *page[2]{}, *settingsOrigin{};
-    ULONGLONG navigationDeadline{};
+    void *page[2]{}, *scene{}, *origin{}, *cancel{}, *awaiter{}, *gate{};
+    enum Phase { Construct, Initializing, Opening, Interactive, Returning, GoingHome } phase{};
+    ULONGLONG deadline{};
     void *emptyTitle[2]{}, *emptyDetail[2]{};
     int firstLayoutFrames{};
-    bool menuRequested{};
-    int delay{}, waiting{}, index{-1};
+    int delay{}, index{-1};
     bool ready{}, escapeHeld{};
-    enum Action { None, Back, Home, Help, Menu, Destination } action{};
+    enum Action { None, Back, Home, Help, Menu } action{};
 };
 NativeView g_view;
-void* g_footerHandle{};
-SetEventFn g_footerOriginal{};
 
 void* Hold(void* obj) {
     if (!obj) return nullptr;
@@ -335,6 +333,13 @@ bool BuildFooter(void* holder) {
 
 void CloseManager() {
     auto& v=g_view;
+    if (v.cancel) {
+        Run(v.cancel,"Cancel");
+        Run(v.cancel,"Dispose");
+    }
+    if (Alive(v.tab)) {
+        if (auto controller=Ref(v.tab,"_tabController")) Run(controller,"Dispose");
+    }
     if (Alive(v.root)) {
         Active(v.root,false);
         Call(g_destroy,nullptr,{v.root},"destroy independent screen");
@@ -352,37 +357,72 @@ bool InHierarchy(void* component) {
     return obj && CallValue(g_gameObjectGetActiveInHierarchy,obj,{},"active hierarchy",active) && active;
 }
 
-// Observe only the screen behind this menu. Never alter the settings
-// canvas, invoke its presenter or retain it beyond this overlay.
-void* SettingsOrigin() {
-    if (!uiApi.settingView) return nullptr;
-    auto views=static_cast<ManagedArray*>(Call(g_resourcesFindObjectsOfTypeAll,nullptr,
-        {uiApi.settingView},"identify navigation origin"));
-    if (!views || views->length>128) return nullptr;
-    for (uintptr_t i=0;i<views->length;++i) {
-        auto view=views->items[i];
-        if (InHierarchy(view)) {
-            auto canvas=Node(TransformOf(view),"ScreenCanvas");
-            if (InHierarchy(canvas)) return Hold(canvas);
-        }
+// Observe the public navigation result, never the type of the underlying
+// screen. Dialog cancellation and rejected destinations leave this intact.
+void CaptureOrigin() {
+    auto& v=g_view;
+    auto scenes=static_cast<ManagedArray*>(Call(g_resourcesFindObjectsOfTypeAll,nullptr,
+        {uiApi.sceneType},"find active scene"));
+    if (!scenes || scenes->length>128) return;
+    for (uintptr_t i=0;i<scenes->length;++i) {
+        auto scene=scenes->items[i];
+        if (!InHierarchy(scene)) continue;
+        auto footer=Get(scene,"get_FooterPresenter");
+        auto top=Get(scene,"get_TopNode");
+        if (!Alive(footer) || !top) continue;
+        v.footer=Hold(footer);
+        v.scene=Hold(scene);
+        v.origin=Hold(top);
+        break;
     }
-    return nullptr;
+}
+
+bool MenuVisible() {
+    for (const auto& entry:g_entries)
+        if (InHierarchy(entry.button)) return true;
+    return false;
+}
+
+// UniTask and its Awaiter are boxed value types returned by runtime_invoke.
+// Keep the box rooted, pass its payload as 'this', consume each result once.
+bool BeginTabTask(NativeView::Phase phase) {
+    auto& v=g_view;
+    void* token{};
+    if (!CallValue(FindMethodOnObject(v.cancel,"get_Token",0),v.cancel,{},"page cancellation token",token)) return false;
+    int index=0;
+    auto task=phase==NativeView::Initializing ?
+        Call(FindMethodOnObject(v.tab,"InitializeAsync",1),v.tab,{&token},"initialize tabs") :
+        Call(FindMethodOnObject(v.tab,"OpenByIndexAsync",2),v.tab,{&index,&token},"open costume tab");
+    if (!task || std::strcmp(ClassNameOf(task),"UniTask")!=0) return false;
+    v.awaiter=Hold(Call(FindMethodOnObject(task,"GetAwaiter",0),g_objectUnbox(task),{},"UniTask.GetAwaiter"));
+    if (!v.awaiter) return false;
+    v.phase=phase;
+    v.deadline=GetTickCount64()+10000;
+    return true;
+}
+
+bool GateScreen(bool visible) {
+    auto gate=g_view.gate;
+    float alpha=visible ? 1.f : 0.f;
+    return Run(gate,"set_alpha",{&alpha}) && Run(gate,"set_interactable",{&visible}) &&
+           Run(gate,"set_blocksRaycasts",{&visible});
 }
 
 bool BuildManager() {
     auto& v=g_view;
     if (v.root) {
-        if (v.ready && !v.navigationDeadline) {
-            v.menuRequested=false;
+        if (v.ready && v.phase==NativeView::Interactive) {
             Run(v.footer,"CloseGlobalMenu");
         }
         return true;
     }
     ModPresentationModel model;
-    if (!LoadPresentationModel(model) || !g_footerHandle) return false;
-    auto footer=UnityResolve::Invoke<void*>("il2cpp_gchandle_get_target",g_footerHandle);
-    if (!Alive(footer) || !(v.footer=Hold(footer))) return false;
-    v.settingsOrigin=SettingsOrigin();
+    if (!LoadPresentationModel(model)) return false;
+    CaptureOrigin();
+    LogF("Mod menu: independent navigation origin=%d",v.origin!=nullptr);
+    if (!v.origin || !v.footer || !v.scene) return false;
+    auto cancel=UnityResolve::Invoke<void*>("il2cpp_object_new",uiApi.cancelClass);
+    if (!cancel || !Run(cancel,".ctor") || !(v.cancel=Hold(cancel))) return false;
     auto source=Call(uiApi.load,nullptr,{UnityResolve::UnityType::String::New("prefabs/screen/settingtopscreen"),
         uiApi.gameType},"read native screen prefab");
     if (!source) return false;
@@ -394,6 +434,8 @@ bool BuildManager() {
     if (!row) { LogError("Mod menu: native switch template not found."); return false; }
     v.root=Hold(NewObject("GmiNativeManager"));
     if (!Active(v.root,false)) return false;
+    v.gate=Hold(Call(uiApi.add,v.root,{uiApi.canvasGroup},"private page visibility"));
+    if (!v.gate || !GateScreen(false)) return false;
     auto holder=Call(g_gameObjectGetTransform,v.root,{},"holder transform");
     auto canvas=CloneUnder(screen,holder);
     v.canvas=Hold(Component(canvas,uiApi.canvas));
@@ -455,22 +497,27 @@ bool EnterNativeScreen() {
         Run(group,"set_interactable",{&enabled});
         Run(group,"set_blocksRaycasts",{&enabled});
     }
-    bool titleOk{};
-    Call(uiApi.setTitle,v.title,{UnityResolve::UnityType::String::New("MOD 管理")},"OverlayTitleView.SetTitle",&titleOk);
-    if (!titleOk) return false;
-    Run(v.title,"PlayInAnimation");
-    // CancellationToken.None, a value type with a null source.
-    void* token=nullptr;
-    if (!Run(v.tab,"InitializeAsync",{&token})) return false;
-    v.waiting=1;
-    return true;
+    return BeginTabTask(NativeView::Initializing);
 }
 
 bool FinishTabs() {
     auto& v=g_view;
+    bool done{};
+    if (!v.awaiter || !CallValue(FindMethodOnObject(v.awaiter,"get_IsCompleted",0),
+        g_objectUnbox(v.awaiter),{},"UniTask.IsCompleted",done)) return false;
+    if (!done) {
+        if (GetTickCount64()<v.deadline) return true;
+        LogErrorF("Mod menu: tab task timed out phase=%d",int(v.phase));
+        return false;
+    }
+    bool ok{};
+    auto completed=v.awaiter;
+    v.awaiter=nullptr;
+    Call(FindMethodOnObject(completed,"GetResult",0),g_objectUnbox(completed),{},"UniTask.GetResult",&ok);
+    if (!ok) return false;
+    LogF("Mod menu: native task completed phase=%d",int(v.phase));
     int count{};
     if (!Number(v.tab,"get_TabCount",count) || count!=2 || !Ref(v.tab,"_tabController")) {
-        if (++v.waiting<90) return true;
         LogErrorF("Mod menu: native tab initialization incomplete count=%d",count);
         return false;
     }
@@ -489,28 +536,9 @@ bool FinishTabs() {
         Call(uiApi.switchSet,b.toggle,{&b.displayedState,&animate},"synchronize active switch");
     }
     Call(uiApi.layout,nullptr,{TransformOf(v.group)},"layout native tabs");
-    // InitializeAsync may already report index zero while both pages
-    // are hidden. Complete both immediate transitions before rendering.
-    int other=1, index=0;
-    if (!Run(v.tab,"OpenByIndexImmediate",{&other}) ||
-        !Run(v.tab,"OpenByIndexImmediate",{&index}) ||
-        !Run(v.tab,"UpdateAllPageStates") ||
-        !Run(v.group,"SetSelectIndex",{&index})) return false;
-    auto first=ObjectOf(v.page[0]);
-    if (!Active(first,true)) return false;
-    // The tab controller owns visibility of offscreen pages (including
-    // always-active flick targets). Don't force-disable the hair page.
-    Vector2 origin{};
-    auto rectTransform=TransformOf(v.page[0]);
-    Call(g_rectSetAnchoredPosition,rectTransform,{&origin},"initial page position");
-    if (auto fade=Get(v.page[0],"get_RootFade")) {
-        float opacity=1.f;
-        bool interactive=true;
-        Run(fade,"set_alpha",{&opacity});
-        Run(fade,"set_interactable",{&interactive});
-        Run(fade,"set_blocksRaycasts",{&interactive});
-    }
-    Call(uiApi.layout,nullptr,{rectTransform},"layout visible page");
+    if (v.phase==NativeView::Initializing) return BeginTabTask(NativeView::Opening);
+    if (v.phase!=NativeView::Opening) return false;
+    Call(uiApi.layout,nullptr,{TransformOf(v.page[0])},"layout visible page");
     Call(uiApi.layout,nullptr,{v.content[0]},"layout visible rows");
     int selected=-1;
     if (!Number(v.tab,"get_CurrentIndex",selected) || selected!=0 ||
@@ -518,8 +546,16 @@ bool FinishTabs() {
         LogErrorF("Mod menu: initial page activation failed index=%d",selected);
         return false;
     }
-    LogF("Mod menu: initial costume page active, originSettings=%d",v.settingsOrigin!=nullptr);
-    if (!Run(v.footer,"CloseGlobalMenu")) return false;
+    bool titleOk{};
+    Call(uiApi.setTitle,v.title,{UnityResolve::UnityType::String::New("MOD 管理")},"OverlayTitleView.SetTitle",&titleOk);
+    if (!titleOk || !Run(v.footer,"CloseGlobalMenu")) return false;
+    float alpha=1.f, duration=.18f;
+    bool allow=true;
+    Run(v.gate,"set_interactable",{&allow});
+    if (!uiApi.fade || !Call(uiApi.fade,nullptr,{v.gate,&alpha,&duration},"native page fade"))
+        if (!GateScreen(true)) return false;
+    Run(v.title,"PlayInAnimation");
+    v.phase=NativeView::Interactive;
     v.firstLayoutFrames=2;
     v.ready=true;
     LogF("Mod menu: native manager ready pages=%d switches=%zu footer=1 tabWidth=%.1f",count,g_toggleBindings.size(),width);
@@ -530,33 +566,22 @@ bool FinishTabs() {
 void LeaveNative(NativeView::Action action) {
     auto& v=g_view;
     v.action=NativeView::None;
-    LogF("Mod menu: navigation action=%d settingsOrigin=%d",int(action),v.settingsOrigin!=nullptr);
-    void* token=nullptr;
-    if (action==NativeView::Menu) {
-        v.menuRequested=Run(v.footer,"OpenGlobalMenuAsync",{&token});
-        return;
+    if (v.phase!=NativeView::Interactive) return;
+    LogF("Mod menu: navigation action=%d",int(action));
+    void* token{};
+    if (!CallValue(FindMethodOnObject(v.cancel,"get_Token",0),v.cancel,{},"navigation token",token)) return;
+    if (action==NativeView::Help) { Run(v.footer,"OpenHelpAsync",{&token}); return; }
+    if (action==NativeView::Menu || action==NativeView::Back) {
+        // The menu opened by Back must outlive this page.
+        if (action==NativeView::Back) token=nullptr;
+        if (!Run(v.footer,"OpenGlobalMenuAsync",{&token}) || action==NativeView::Menu) return;
+        v.phase=NativeView::Returning;
+    } else if (action==NativeView::Home) {
+        auto button=Get(Get(v.footer,"get_View"),"get_HomeButton");
+        if (!Alive(button) || !Run(button,"OnClickedHandler")) return;
+        v.phase=NativeView::GoingHome;
     }
-    if (action==NativeView::Help) {
-        Run(v.footer,"OpenHelpAsync",{&token});
-        return;
-    }
-    if (action==NativeView::Destination) { CloseManager(); return; }
-    const bool covered=InHierarchy(v.settingsOrigin);
-    if (action==NativeView::Home || covered) {
-        auto button=Get(Get(v.footer,"get_View"),action==NativeView::Home ?
-                        "get_HomeButton" : "get_BackButton");
-        // Dispatch through the live footer once, keeping our canvas in
-        // place until the underlying settings screen has left the stack.
-        if (!Alive(button) || !Run(button,"OnClickedHandler")) {
-            LogError("Mod menu: footer navigation unavailable.");
-            return;
-        }
-        if (covered) {
-            v.navigationDeadline=GetTickCount64()+4000;
-            return;
-        }
-    }
-    CloseManager();
+    v.deadline=GetTickCount64()+2000;
 }
 
 void ProcessManager() {
@@ -564,23 +589,30 @@ void ProcessManager() {
     if (!v.root) return;
     bool escape=(GetKeyState(VK_ESCAPE)&0x8000)!=0 && GetActiveWindow()==GetForegroundWindow();
     if (!Alive(v.root) || !Alive(v.footer)) { CloseManager(); return; }
-    if (v.navigationDeadline) {
-        if (!InHierarchy(v.settingsOrigin)) {
-            Log("Mod menu: underlying navigation completed.");
+    if (!Alive(v.scene)) { CloseManager(); return; }
+    {
+        auto top=Get(v.scene,"get_TopNode");
+        if (top && top!=v.origin) {
+            Log("Mod menu: scene navigation committed.");
             CloseManager();
-        } else if (GetTickCount64()>=v.navigationDeadline) {
-            LogError("Mod menu: footer navigation timed out; releasing overlay.");
-            CloseManager();
+            return;
         }
-        return;
+        if (v.phase==NativeView::Returning || v.phase==NativeView::GoingHome) {
+            if (v.phase==NativeView::Returning && MenuVisible()) CloseManager();
+            else if (GetTickCount64()>=v.deadline) {
+                if (v.phase==NativeView::GoingHome) CloseManager();
+                else {
+                    Log("Mod menu: menu did not open, retaining current page.");
+                    v.phase=NativeView::Interactive;
+                }
+            }
+            return;
+        }
     }
     bool back=escape && !v.escapeHeld;
     v.escapeHeld=escape;
     if (back && v.ready) {
-        bool menuVisible=false;
-        for (const auto& entry:g_entries)
-            if (InHierarchy(entry.button)) { menuVisible=true; break; }
-        if (!menuVisible) LeaveNative(NativeView::Back);
+        if (!MenuVisible()) LeaveNative(NativeView::Back);
         return;
     }
     if (v.delay>0) {
@@ -617,6 +649,9 @@ void ProcessManager() {
     for (auto& b:g_toggleBindings) {
         if (!b.clicked) continue;
         b.clicked=false;
+        bool actual{};
+        if (CallValue(FindMethodOnObject(b.toggle,"get_IsOn",0),b.toggle,{},"native click result",actual)
+            && actual==b.enabled) continue;
         HandleModToggle(&b);
     }
     for (auto& b:g_toggleBindings) {
@@ -647,13 +682,6 @@ void UNITY_CALLING_CONVENTION EventSystemUpdateHook(void* self, void* method) {
     if (g_view.root) GuardedManager(false);
 }
 
-void UNITY_CALLING_CONVENTION FooterSetEventHook(void* self, void* method) {
-    if (g_footerOriginal) g_footerOriginal(self,method);
-    if (!self) return;
-    if (g_footerHandle) UnityResolve::Invoke<void>("il2cpp_gchandle_free",g_footerHandle);
-    g_footerHandle=UnityResolve::Invoke<void*>("il2cpp_gchandle_new",self,false);
-}
-
 void UNITY_CALLING_CONVENTION PressHook(void* self, void* method) {
     for (const auto& entry:g_entries) {
         if (!self || self!=entry.button) continue;
@@ -665,19 +693,8 @@ void UNITY_CALLING_CONVENTION PressHook(void* self, void* method) {
         return;
     }
     auto& v=g_view;
-    if (self && v.ready && v.menuRequested) {
-        for (const auto& entry:g_entries) {
-            if (!InHierarchy(entry.owner)) continue;
-            auto buttons=ComponentsInChildren(entry.owner,uiApi.button);
-            if (std::find(buttons.begin(),buttons.end(),self)==buttons.end()) continue;
-            v.menuRequested=false;
-            if (self!=Get(entry.owner,"get_CloseButton")) v.action=NativeView::Destination;
-            break;
-        }
-    }
     if (g_pressOriginal) g_pressOriginal(self,method);
-    if (!self || !v.ready || v.navigationDeadline) return;
-    if (self==v.back || self==v.home || self==v.menu || self==v.help) v.menuRequested=false;
+    if (!self || !v.ready || v.phase!=NativeView::Interactive) return;
     if (self==v.back) v.action=NativeView::Back;
     else if (self==v.home) v.action=NativeView::Home;
     else if (self==v.menu) v.action=NativeView::Menu;

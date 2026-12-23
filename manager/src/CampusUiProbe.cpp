@@ -1199,7 +1199,12 @@ namespace GakumasModManager {
             const auto rebuild=ui ? ui->Get("LayoutRebuilder","UnityEngine.UI") : nullptr;
             if (!text || !footerClass || !title || !toggle || !nativeCanvas || !rebuild) return;
             g_nativeText=ManagedTypeOf(text);
-    uiApi.settingView=ManagedTypeOf(assembly->Get("SettingTopScreenView","Campus.OutGame"));
+    uiApi.sceneType=ManagedTypeOf(assembly->Get("OutGameScenePresenter","Campus.OutGame"));
+    if (auto fades=assembly->Get("CanvasGroupExtensions","Campus.Common.Extensions"))
+        uiApi.fade=FindMethodInClass(fades->address,"DOFadeBlocking",3);
+    auto cancel=FindClassAcrossAssemblies("CancellationTokenSource","System.Threading",{UnityResolve::Get("mscorlib.dll")});
+    if (!cancel || !uiApi.sceneType) return;
+    uiApi.cancelClass=cancel->address;
             g_setText=FindMethodInClass(text->address,"set_text",1);
             g_localize=FindMethodInClass(text->address,"set_LocalizeKey",1);
             uiApi.layout=FindMethodInClass(rebuild->address,"ForceRebuildLayoutImmediate",1);
@@ -1403,9 +1408,6 @@ namespace GakumasModManager {
                 Log("Mod menu: MinHook initialization failed.");
                 return;
             }
-            if (!Install(footerClass->Get<UnityResolve::Method>("SetEvent"),
-                    reinterpret_cast<void*>(&FooterSetEventHook),
-                    reinterpret_cast<void**>(&g_footerOriginal), "OutGameFooterPresenter.SetEvent")) return;
             if (!Install(eventSystem->Get<UnityResolve::Method>("Update"),
                     reinterpret_cast<void*>(&EventSystemUpdateHook),
                     reinterpret_cast<void**>(&g_eventSystemUpdateOriginal), "EventSystem.Update")) return;
@@ -1415,7 +1417,7 @@ namespace GakumasModManager {
             if (Install(g_menuPresenter->Get<UnityResolve::Method>("SetEvent"),
                     reinterpret_cast<void*>(&SetEventHook),
                     reinterpret_cast<void**>(&g_setEventOriginal), "MenuPresenter.SetEvent"))
-                Log("Mod menu: RC5 native controls installed.");
+                Log("Mod menu: RC5 native3 async controls installed.");
         }
     }
 
