@@ -1235,6 +1235,9 @@ namespace GakumasModManager {
             const auto menuButtonIconSetting = assembly
                 ? assembly->Get("MenuButtonIconSetting", "Campus.Common") : nullptr;
             const auto image = ui ? ui->Get("Image", "UnityEngine.UI") : nullptr;
+            uiApi.image=ManagedTypeOf(image);
+            uiApi.blur=ManagedTypeOf(FindClassAcrossAssemblies("BackgroundBlur","Campus.Common",{submodule,assembly}));
+            uiApi.glass=ManagedTypeOf(FindClassAcrossAssemblies("CampusGlass","Campus.Common",{submodule,assembly}));
             const auto eventSystem = ui
                 ? ui->Get("EventSystem", "UnityEngine.EventSystems") : nullptr;
             const auto rectTransform = core
@@ -1417,7 +1420,7 @@ namespace GakumasModManager {
             if (Install(g_menuPresenter->Get<UnityResolve::Method>("SetEvent"),
                     reinterpret_cast<void*>(&SetEventHook),
                     reinterpret_cast<void**>(&g_setEventOriginal), "MenuPresenter.SetEvent"))
-                Log("Mod menu: RC5 native3 async controls installed.");
+                Log("Mod menu: RC5 native4 async controls installed.");
         }
     }
 

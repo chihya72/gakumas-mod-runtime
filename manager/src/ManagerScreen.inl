@@ -2,7 +2,7 @@
 // from an active settings screen. The instance root stays inactive until
 // the configuration pages have been removed and both data sets are bound.
 struct NativeUi {
-    void *sceneType{}, *cancelClass{}, *gameClass{}, *gameType{}, *rect{}, *tab{}, *page{}, *tabButton{}, *group{},
+    void *image{}, *blur{}, *glass{}, *sceneType{}, *cancelClass{}, *gameClass{}, *gameType{}, *rect{}, *tab{}, *page{}, *tabButton{}, *group{},
         *toggle{}, *button{}, *canvas{}, *title{}, *transition{}, *canvasGroup{};
     const void *fade{}, *load{}, *add{}, *setParent{}, *child{}, *count{}, *setName{},
         *setTitle{}, *getPosition{}, *getPivot{}, *getRect{}, *layout{}, *switchSet{}, *switchDisabled{};
@@ -322,6 +322,10 @@ bool BuildFooter(void* holder) {
     auto menu=Node(area,"MenuButtonRoot");
     if (!Active(ObjectOf(clone),true) || !Active(ObjectOf(footer),true) ||
         !Active(ObjectOf(menu),true) || !Active(ObjectOf(home),true) || !Active(ObjectOf(help),true)) return false;
+    for (auto part:{home,help}) {
+        auto separator=Node(part,"Separator");
+        if (!Active(ObjectOf(separator),true) || !Active(ObjectOf(Node(separator,"Image")),true)) return false;
+    }
     v.home=Hold(Component(Node(home,"HomeButton"),uiApi.button));
     v.help=Hold(Component(Node(help,"HelpButton"),uiApi.button));
     v.back=Hold(Component(Node(layout,"BackButton"),uiApi.button));
@@ -478,6 +482,20 @@ bool BuildManager() {
     LogF("Mod menu: native view prepared tabs=2 rows=%zu originalButtons=%zu",g_toggleBindings.size(),buttons.size());
     return true;
 }
+// These glass components sample the scene beneath our independent canvas.
+// Keep the sliced native sprites and tap effects, isolate the three fills.
+bool IsolateGlass(void* tr, bool title) {
+    if (!tr || !uiApi.image || !uiApi.glass || !uiApi.blur) return false;
+    auto image=Component(tr,uiApi.image);
+    bool off=false;
+    struct Tint { float r,g,b,a; };
+    auto color=title ? Tint{1,1,1,1} : Tint{.656f,.608f,.608f,1};
+    return image && Run(Component(tr,uiApi.glass),"set_enabled",{&off})
+        && Run(Component(tr,uiApi.blur),"set_enabled",{&off})
+        && Run(image,"set_material",{nullptr}) && Run(image,"set_color",{&color})
+        && Run(image,"SetMaterialDirty");
+}
+
 
 // All switch and tab input goes through CampusButtonBase.OnClicked first.
 // Unity's switch player owns sound and timeline playback. Reconcile only
@@ -497,6 +515,13 @@ bool EnterNativeScreen() {
         Run(group,"set_interactable",{&enabled});
         Run(group,"set_blocksRaycasts",{&enabled});
     }
+    auto area=Node(TransformOf(v.bar),"ContentArea");
+    auto strip=Node(area,"FooterRoot/FooterTransitionRoot");
+    bool heading=IsolateGlass(Node(TransformOf(v.canvas),"ContentArea/OverlayTitle/Background"),true);
+    bool left=IsolateGlass(Node(strip,"Glass"),false);
+    bool right=IsolateGlass(Node(area,"MenuButtonRoot/MenuButton/ButtonRoot/Glass"),false);
+    Call(uiApi.layout,nullptr,{strip},"rebuild private footer layout");
+    LogF("Mod menu: isolated backgrounds title=%d footer=%d menu=%d",heading,left,right);
     return BeginTabTask(NativeView::Initializing);
 }
 
@@ -581,7 +606,7 @@ void LeaveNative(NativeView::Action action) {
         if (!Alive(button) || !Run(button,"OnClickedHandler")) return;
         v.phase=NativeView::GoingHome;
     }
-    v.deadline=GetTickCount64()+2000;
+    v.deadline=GetTickCount64()+(v.phase==NativeView::GoingHome ? 450 : 2000);
 }
 
 void ProcessManager() {

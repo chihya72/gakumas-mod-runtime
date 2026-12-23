@@ -64,6 +64,7 @@ def check(data):
     canvas = child(root, 'ScreenCanvas')
     require(canvas, 'CampusCanvas', 'CampusGraphicRaycaster')
     require(child(canvas, 'ContentArea/OverlayTitle'), 'OverlayTitleView')
+    require(child(canvas, 'ContentArea/OverlayTitle/Background'), 'Image', 'CampusGlass', 'BackgroundBlur')
     tab = child(canvas, 'ContentArea/CampusSimpleTab')
     require(tab, 'CampusSimpleTab')
     group = child(tab, 'CampusSimpleTabButtonGroup')
@@ -90,6 +91,10 @@ def check(data):
         require(tr, 'OutGameFooterView', 'OutGameFooterPresenter')
         area = child(tr, 'Canvas/ContentArea')
         layout = child(area,'FooterRoot/FooterTransitionRoot/HorizontalLayout')
+        for path in ('HomeButtonRoot/Separator/Image', 'HelpButtonRoot/Separator/Image'):
+            require(child(layout, path), 'Image')
+        for path in ('FooterRoot/FooterTransitionRoot/Glass', 'MenuButtonRoot/MenuButton/ButtonRoot/Glass'):
+            require(child(area, path), 'Image', 'CampusGlass', 'BackgroundBlur')
         for name in ('HomeButtonRoot/HomeButton','HelpButtonRoot/HelpButton','BackButton'):
             require(child(layout,name),'CampusButton')
         require(child(area,'MenuButtonRoot/MenuButton'),'GlassButton')

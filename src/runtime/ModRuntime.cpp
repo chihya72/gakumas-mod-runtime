@@ -6353,8 +6353,10 @@ namespace GakumasMod::Runtime {
                 // so, but nothing changes.
                 {
                     std::lock_guard lock(g_materialOverrideMutex);
-                    g_materialTextureOverrides.erase(patched);
-                    g_materialTextureOverrides.erase(live);
+                    // The native prefab survives OFF. Keep its overrides for
+                    // subsequent instances and for repeated live OFF/ON.
+                    if (!patch.nativePrefab) g_materialTextureOverrides.erase(patched);
+                    if (!patch.nativePrefab || live!=patched) g_materialTextureOverrides.erase(live);
                     g_rendererTextureOverrideCache.erase(renderer);
                 }
 
@@ -6373,6 +6375,108 @@ namespace GakumasMod::Runtime {
                     "[ModAsset] Restored original textures: renderer=%p slot=%u material=%p properties=%zu/%zu",
                     renderer, static_cast<unsigned>(i), live, restored, entries.size());
             }
+        }
+
+        // Native-base chains are already registered on this actor. OFF only
+        // detaches its renderer. Never rebuild or register the chains again.
+        struct SuspendedNativeRenderer {
+            ReversibleRendererPatch undo;
+            RendererEnvelope bounds;
+            Il2CppGCHandle renderer{}, mesh{}, original{}, bones{}, root{}, materials{};
+            bool hasRoot{};
+            struct Texture { unsigned slot; int id; Il2CppGCHandle value; };
+            std::vector<Texture> textures;
+            std::vector<Il2CppGCHandle> handles;
+            Il2CppGCHandle keep(void* obj) {
+                if (!obj) return nullptr;
+                auto h=UnityResolve::Invoke<Il2CppGCHandle>("il2cpp_gchandle_new",obj,false);
+                if (h) handles.push_back(h);
+                return h;
+            }
+            ~SuspendedNativeRenderer() {
+                for (auto h:handles) UnityResolve::Invoke<void>("il2cpp_gchandle_free",h);
+            }
+        };
+        std::vector<std::unique_ptr<SuspendedNativeRenderer>> suspendedNative;
+
+        void SuspendNative(void* renderer,const ReversibleRendererPatch& patch) {
+            if (GetSkinnedMeshRendererSharedMesh(renderer)!=patch.patchedMesh) return;
+            auto item=std::make_unique<SuspendedNativeRenderer>();
+            item->undo=patch;
+            item->bounds=ReadEnvelope(renderer);
+            item->renderer=item->keep(renderer);
+            item->mesh=item->keep(patch.patchedMesh);
+            item->original=item->keep(patch.originalMesh);
+            item->bones=item->keep(GetSkinnedMeshRendererBones(renderer));
+            auto root=GetSkinnedMeshRendererRootBone(renderer);
+            item->hasRoot=root!=nullptr;
+            item->root=item->keep(root);
+            auto slots=reinterpret_cast<UnityArray<void*>*>(GetRendererSharedMaterials(renderer));
+            item->materials=item->keep(slots);
+            if (!item->renderer || !item->mesh || !item->original || !item->bones ||
+                !item->materials || (root && !item->root)) return;
+            for (unsigned i=0;i<slots->max_length && i<patch.patchedMaterials.size();++i) {
+                auto mat=slots->At(i);
+                if (!mat || (i<patch.originalMaterials.size() && mat==patch.originalMaterials[i])) continue;
+                for (const auto& entry:GetRegisteredMaterialTextureOverrides(patch.patchedMaterials[i])) {
+                    auto tex=GetMaterialTexture(mat,entry.propertyId);
+                    if (auto h=item->keep(tex)) item->textures.push_back({i,entry.propertyId,h});
+                }
+            }
+            std::lock_guard lock(g_reversiblePatchMutex);
+            suspendedNative.push_back(std::move(item));
+        }
+
+        size_t ResumeNative(const LocalModAssetReplacement& rule) {
+            auto klass=Il2cppUtils::GetClass("UnityEngine.CoreModule.dll","UnityEngine","SkinnedMeshRenderer");
+            if (!klass) return 0;
+            auto current=klass->FindObjectsByType<void*>();
+            size_t applied=0;
+            decltype(suspendedNative) pending;
+            {
+                std::lock_guard lock(g_reversiblePatchMutex);
+                for (auto it=suspendedNative.begin();it!=suspendedNative.end();) {
+                    if ((*it)->undo.modId!=rule.modId || (*it)->undo.sourceName!=rule.sourceName) { ++it; continue; }
+                    pending.push_back(std::move(*it));
+                    it=suspendedNative.erase(it);
+                }
+            }
+            for (auto& item:pending) {
+                auto& s=*item;
+                // A refreshed bundle may have replaced the prepared prefab.
+                if (std::none_of(rule.surfaces.begin(),rule.surfaces.end(),[&](const auto& surface){
+                    return surface.undo && surface.mesh==s.undo.patchedMesh &&
+                           surface.renderer==s.undo.patchedRenderer;
+                })) continue;
+                auto r=UnityResolve::Invoke<void*>("il2cpp_gchandle_get_target",s.renderer);
+                if (!r || std::find(current.begin(),current.end(),r)==current.end() ||
+                    !IsNativeObjectAlive(r) || !LiveBackup(s.original) ||
+                    GetSkinnedMeshRendererSharedMesh(r)!=s.undo.originalMesh) continue;
+                auto mesh=LiveBackup(s.mesh);
+                auto root=LiveBackup(s.root);
+                auto bones=UnityResolve::Invoke<UnityArray<void*>*>("il2cpp_gchandle_get_target",s.bones);
+                auto slots=UnityResolve::Invoke<UnityArray<void*>*>("il2cpp_gchandle_get_target",s.materials);
+                if (!mesh || !bones || !slots || (s.hasRoot && !root)) continue;
+                auto valid=[](auto array) {
+                    for (unsigned i=0;i<array->max_length;++i)
+                        if (auto obj=array->At(i); obj && !IsNativeObjectAlive(obj)) return false;
+                    return true;
+                };
+                if (!valid(bones) || !valid(slots) ||
+                    std::any_of(s.textures.begin(),s.textures.end(),[](const auto& t){return !LiveBackup(t.value);})) continue;
+                if (!SetRendererSharedMaterials(r,slots)) continue;
+                SetSkinnedMeshRendererBones(r,bones);
+                SetSkinnedMeshRendererRootBone(r,root);
+                SetSkinnedMeshRendererSharedMesh(r,mesh);
+                for (const auto& t:s.textures) SetMaterialTexture(slots->At(t.slot),t.id,LiveBackup(t.value));
+                ApplyEnvelope(r,s.bounds,mesh);
+                if (slots->max_length) TrackBodyRamp(slots->At(0),nullptr,rule.sourceName,false);
+                RefreshSkinnedMeshRendererState(r);
+                RememberRendererPatch(s.undo);
+                if (GetSkinnedMeshRendererSharedMesh(r)==mesh) ++applied;
+            }
+            Log::InfoFmt("[ModAsset] Native resume mod=%s sameActor=%zu chainsRebuilt=0",rule.modId.c_str(),applied);
+            return applied;
         }
 
         size_t RestoreLiveModInstances(const std::string& modId) {
@@ -6401,6 +6505,7 @@ namespace GakumasMod::Runtime {
             std::vector<ReversibleRendererPatch> patches;
             {
                 std::lock_guard lock(g_reversiblePatchMutex);
+                std::erase_if(suspendedNative,[&](const auto& p){return p->undo.modId==modId;});
                 for (auto iter = g_reversibleRendererPatches.begin();
                      iter != g_reversibleRendererPatches.end();) {
                     if (iter->modId == modId) {
@@ -6494,6 +6599,7 @@ namespace GakumasMod::Runtime {
                 const auto restoredMaterials = BuildRestoredMaterialArray(*patch);
                 if (!restoredMaterials) continue;
 
+                if (patch->nativePrefab) SuspendNative(renderer,*patch);
                 SetSkinnedMeshRendererBones(renderer, restoredBones);
                 if (!patch->originalRootBoneName.empty()) {
                     if (const auto root = GetHierarchyRoot(renderer)) {
@@ -6570,9 +6676,9 @@ namespace GakumasMod::Runtime {
                 // a destroyed mesh and draws nothing — the leading suspect for "the first
                 // actor built after OFF has no body at all".  Measure it before acting on it.
                 const auto target = patch->patchedRenderer;
-                const auto targetHoldsClone = target && IsNativeObjectAlive(target)
+                const auto targetHoldsClone = target && liveRendererSet.contains(target)
                     && GetSkinnedMeshRendererSharedMesh(target) == patch->patchedMesh;
-                ReleaseRuntimeMeshClone(patch->patchedMesh);
+                if (!patch->nativePrefab) ReleaseRuntimeMeshClone(patch->patchedMesh);
 
                 ++restoredCount;
                 // What the renderer actually looks like AFTER the restore.  "Hot-restored"
@@ -7061,6 +7167,7 @@ namespace GakumasMod::Runtime {
             LocalModAssetReplacement& replacement,
             const bool refreshAnimationRigs = true,
             void* observedRenderer = nullptr) {
+            if (replacement.nativeBase) return ResumeNative(replacement);
             if (replacement.replaceWholeObject || replacement.attachToOriginal) {
                 Log::WarnFmt(
                     "[ModAsset] Hot reapply unsupported for whole-object/attach rule: mod=%s source=%s",
@@ -10012,6 +10119,7 @@ namespace GakumasMod::Runtime {
         }
         {
             std::lock_guard lock(g_reversiblePatchMutex);
+            suspendedNative.clear();
             g_reversibleRendererPatches.clear();
             g_reapplyRendererIdentities.clear();
         }
